@@ -22,12 +22,16 @@ const envSchema = z.object({
 
   // ERP Integration
   ERP_MODE: z.enum(['mock', 'live']).default('mock'),
-  ERP_API_BASE_URL: z.string().default('http://localhost:4000/api/v1'),
-  INOVAR_FISCAL_API_URL: z.string().default('http://localhost:3010'),
+  ERP_API_BASE_URL: z.string().default('https://inovarfiscal.hneemias.cloud'),
+  INOVAR_FISCAL_API_URL: z.string().default('https://inovarfiscal.hneemias.cloud'),
+  INOVAR_FISCAL_MCP_URL: z.string().default(''),
+  INOVAR_FISCAL_API_KEY: z.string().default(''),
+  INOVAR_FISCAL_SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(0).max(1440).default(15),
+  INOVAR_FISCAL_SYNC_DAYS: z.coerce.number().int().min(1).max(90).default(7),
   ERP_API_TOKEN: z.string().default(''),
   ERP_AUTH_TYPE: z.enum(['bearer', 'api-key', 'basic']).default('bearer'),
   ERP_API_KEY_HEADER: z.string().default('X-API-Key'),
-  ERP_API_TIMEOUT_MS: z.coerce.number().int().min(1000).max(60000).default(8000),
+  ERP_API_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(45000),
 
   // AI Providers
   LLM_PROVIDER: z.enum(['livekit-inference', 'google', 'openai']).default('livekit-inference'),

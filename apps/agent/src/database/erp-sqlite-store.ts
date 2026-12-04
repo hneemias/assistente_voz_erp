@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { env } from '../config/env.ts';
 import { ErpNotFoundError, ErpValidationError } from '../integrations/erp/erp-errors.ts';
 import realOrdersData from '../integrations/erp/mock-data/real-erp-orders.json' with { type: 'json' };
 import {
@@ -168,9 +169,9 @@ export class ErpSqliteStore {
     this.initTables();
     this.seedCatalog();
 
-    // Se o banco estiver zerado (primeiro deploy no servidor ou volume novo),
-    // popula com o histórico de ordens reais locais para o cache não ficar vazio
-    if (this.getCount() === 0) {
+    // Em modo MOCK ou testes, popula com o histórico local de demonstração se o cache estiver zerado.
+    // Em modo LIVE, os dados reais chegam diretamente da API/MCP do InovarFiscal.
+    if ((isTestEnv || env.ERP_MODE === 'mock') && this.getCount() === 0) {
       if (realOrdersData && Array.isArray((realOrdersData as any).result)) {
         this.ingestRawOrders((realOrdersData as any).result);
       }
@@ -258,10 +259,15 @@ export class ErpSqliteStore {
         estoque_atual = excluded.estoque_atual
     `);
 
+    const isMockOrTest = isTestEnv || env.ERP_MODE === 'mock';
     const standardProducts: [string, string, string, string, string, string, 'UN' | 'L' | 'KG' | 'KIT' | 'PAR' | 'M', number, number, number][] = [
-      ['PROD-101', '101', 'Filtro de Óleo Tecfil PSL55', 'Filtros', 'Tecfil', 'PSL55', 'UN', 45.0, 18, 5],
-      ['PROD-201', '201', 'Óleo Motor 5W30 Sintético', 'Lubrificantes', 'Castrol', '5W30', 'L', 58.0, 24, 10],
-      ['PROD-125', '125', 'Pastilha de Freio Cobreq', 'Freios', 'Cobreq', 'N-250', 'KIT', 185.0, 4, 5],
+      ...(isMockOrTest
+        ? ([
+            ['PROD-101', '101', 'Filtro de Óleo Tecfil PSL55', 'Filtros', 'Tecfil', 'PSL55', 'UN', 45.0, 18, 5],
+            ['PROD-201', '201', 'Óleo Motor 5W30 Sintético', 'Lubrificantes', 'Castrol', '5W30', 'L', 58.0, 24, 10],
+            ['PROD-125', '125', 'Pastilha de Freio Cobreq', 'Freios', 'Cobreq', 'N-250', 'KIT', 185.0, 4, 5],
+          ] as [string, string, string, string, string, string, 'UN' | 'L' | 'KG' | 'KIT' | 'PAR' | 'M', number, number, number][])
+        : []),
       ['PROD-544-PT', '544-PT', 'Refil de Tinta Epson 544 Preto Original', 'Tintas e Suprimentos', 'Epson', 'T544 65ml Preto', 'UN', 60.0, 15, 3],
       ['PROD-544-CY', '544-CY', 'Refil de Tinta Epson 544 Ciano Original', 'Tintas e Suprimentos', 'Epson', 'T544 65ml Ciano', 'UN', 60.0, 8, 3],
       ['PROD-544-MG', '544-MG', 'Refil de Tinta Epson 544 Magenta Original', 'Tintas e Suprimentos', 'Epson', 'T544 65ml Magenta', 'UN', 60.0, 9, 3],
@@ -287,10 +293,14 @@ export class ErpSqliteStore {
     `);
 
     const standardServices: [string, string, string, number, number][] = [
-      ['SRV-01', 'S01', 'Troca de óleo e filtro', 90.0, 45],
-      ['SRV-02', 'S02', 'Alinhamento e balanceamento 3D', 150.0, 60],
-      ['SRV-03', 'S03', 'Revisão completa do sistema de freios', 220.0, 90],
-      ['SRV-04', 'S04', 'Diagnóstico computadorizado via scanner', 120.0, 30],
+      ...(isMockOrTest
+        ? ([
+            ['SRV-01', 'S01', 'Troca de óleo e filtro', 90.0, 45],
+            ['SRV-02', 'S02', 'Alinhamento e balanceamento 3D', 150.0, 60],
+            ['SRV-03', 'S03', 'Revisão completa do sistema de freios', 220.0, 90],
+            ['SRV-04', 'S04', 'Diagnóstico computadorizado via scanner', 120.0, 30],
+          ] as [string, string, string, number, number][])
+        : []),
       ['SRV-1091', '1091', 'FORMATACAO DESKTOP', 120.0, 90],
       ['SRV-1109', '1109', 'LIMPEZA INTERNA COMPLETA', 280.0, 120],
       ['SRV-1683', '1683', 'RESET DE IMPRESSORA', 120.0, 45],
@@ -428,17 +438,20 @@ export class ErpSqliteStore {
       const osServicos: ItemServicoOS[] = [];
       const osProdutos: ItemProdutoOS[] = [];
 
-      for (const it of raw.itens || []) {
+      for (let idx = 0; idx < (raw.itens || []).length; idx++) {
+        const it = raw.itens[idx];
+        const seqStr = String(it.seq ?? it.item ?? idx + 1);
         const isService = /servico|analise|reset|formatac|limpeza/i.test(it.produtoServico);
         const qtd = Number(it.quantidade || 1);
         const vlrUnit = parseBrazilianCurrency(it.unitario || it.valorUnitario || 0);
         const subtotal = parseBrazilianCurrency(it.totalLiquido || it.totalBruto) || (qtd * vlrUnit) || parseBrazilianCurrency(it.valorTotal || 0);
 
         if (isService) {
-          const srvId = `SRV-${it.codigo || it.item || 1}`;
+          const srvId = `SRV-${it.codigo || seqStr}`;
           insertDynamicServico.run(srvId, String(it.codigo || ''), it.produtoServico, vlrUnit);
           osServicos.push({
-            item_id: `ITEM-S-${raw.numero}-${it.item || it.seq || 1}`,
+            item_id: `ITEM-S-${raw.numero}-${seqStr}`,
+            seq: seqStr,
             servico_id: srvId,
             codigo: String(it.codigo || ''),
             descricao: it.produtoServico,
@@ -447,7 +460,7 @@ export class ErpSqliteStore {
             subtotal,
           });
         } else {
-          const prodId = `PROD-${it.codigo || it.item || 1}`;
+          const prodId = `PROD-${it.codigo || seqStr}`;
           insertDynamicProduto.run(
             prodId,
             String(it.codigo || ''),
@@ -459,7 +472,8 @@ export class ErpSqliteStore {
             vlrUnit,
           );
           osProdutos.push({
-            item_id: `ITEM-P-${raw.numero}-${it.item || it.seq || 1}`,
+            item_id: `ITEM-P-${raw.numero}-${seqStr}`,
+            seq: seqStr,
             produto_id: prodId,
             codigo: String(it.codigo || ''),
             nome: it.produtoServico,
@@ -474,8 +488,7 @@ export class ErpSqliteStore {
       const totalServicos = osServicos.reduce((acc, s) => acc + s.subtotal, 0);
       const totalProdutos = osProdutos.reduce((acc, p) => acc + p.subtotal, 0);
       const valorTotal =
-        parseBrazilianCurrency(raw.vendedor) ||
-        parseBrazilianCurrency(raw.total || raw.totalOS) ||
+        parseBrazilianCurrency(raw.totalOS ?? raw.total) ||
         (totalServicos + totalProdutos);
       const totalDesconto = parseBrazilianCurrency(raw.desconto);
       const statusCanonico = mapSituationToStatus(raw.situacao || 'Em aberto');

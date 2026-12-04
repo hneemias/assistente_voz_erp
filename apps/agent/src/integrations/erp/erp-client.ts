@@ -4,8 +4,14 @@ import { buildEndpointUrl, getEndpointDefinition } from './erp-endpoints.ts';
 import {
   ErpContractPendingError,
   ErpError,
+  ErpNotFoundError,
   ErpTimeoutError,
+  ErpValidationError,
 } from './erp-errors.ts';
+import {
+  defaultInovarFiscalMcpClient,
+  InovarFiscalMcpClient,
+} from './inovar-fiscal-mcp-client.ts';
 import { defaultMockStore, type ErpMockStore } from './erp-mock-adapter.ts';
 import type {
   ErpOperationName,
@@ -29,6 +35,7 @@ export interface ErpClientOptions {
   baseUrl?: string;
   timeoutMs?: number;
   mockStore?: ErpMockStore;
+  mcpClient?: InovarFiscalMcpClient;
   fetchImpl?: typeof fetch;
   allowUnconfiguredLiveEndpoints?: boolean;
 }
@@ -44,16 +51,76 @@ export class ErpClient {
   public readonly baseUrl: string;
   private readonly defaultTimeoutMs: number;
   public readonly mockStore: ErpMockStore;
+  public readonly mcpClient: InovarFiscalMcpClient;
   private readonly fetchImpl: typeof fetch;
   private readonly allowUnconfiguredLiveEndpoints: boolean;
 
   constructor(options?: ErpClientOptions) {
     this.mode = options?.mode ?? env.ERP_MODE;
-    this.baseUrl = options?.baseUrl ?? env.ERP_API_BASE_URL;
+    this.baseUrl = options?.baseUrl ?? env.INOVAR_FISCAL_API_URL ?? env.ERP_API_BASE_URL;
     this.defaultTimeoutMs = options?.timeoutMs ?? env.ERP_API_TIMEOUT_MS;
     this.mockStore = options?.mockStore ?? defaultMockStore;
     this.fetchImpl = options?.fetchImpl ?? globalThis.fetch;
     this.allowUnconfiguredLiveEndpoints = options?.allowUnconfiguredLiveEndpoints ?? false;
+    this.mcpClient =
+      options?.mcpClient ??
+      (options?.fetchImpl || options?.timeoutMs
+        ? new InovarFiscalMcpClient({
+            timeoutMs: this.defaultTimeoutMs,
+            fetchImpl: this.fetchImpl,
+          })
+        : defaultInovarFiscalMcpClient);
+  }
+
+  private get useInovarFiscalLive(): boolean {
+    return this.mode === 'live' && !this.allowUnconfiguredLiveEndpoints;
+  }
+
+  /**
+   * Busca uma OS no cache SQLite local; em modo live, faz cache-through direto no InovarFiscal MCP.
+   */
+  private async ensureOrderInCache(
+    numeroOs: string,
+    options?: RequestExecutionOptions,
+  ): Promise<OrdemServicoDetalhada> {
+    try {
+      return this.mockStore.consultarDetalhesOS(numeroOs);
+    } catch (err) {
+      if (!(err instanceof ErpNotFoundError) || !this.useInovarFiscalLive) {
+        throw err;
+      }
+      const rawOrder = await this.mcpClient.getServiceOrder(numeroOs, {
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs,
+      });
+      if (!rawOrder) {
+        throw new ErpNotFoundError(
+          'consultar_os',
+          `Ordem de Serviço ${numeroOs} não encontrada no InovarFiscal ERP.`,
+        );
+      }
+      this.mockStore.ingestRawOrders([rawOrder]);
+      return this.mockStore.consultarDetalhesOS(String(rawOrder.numero || numeroOs));
+    }
+  }
+
+  /**
+   * Atualiza o cache local após uma edição no InovarFiscal MCP.
+   */
+  private async refreshOrderAfterEdit(
+    numeroOs: string,
+    updatedOrder: Awaited<ReturnType<InovarFiscalMcpClient['getServiceOrder']>>,
+  ): Promise<OrdemServicoDetalhada> {
+    if (updatedOrder) {
+      this.mockStore.ingestRawOrders([updatedOrder]);
+      return this.mockStore.consultarDetalhesOS(String(updatedOrder.numero || numeroOs));
+    }
+    const fetched = await this.mcpClient.getServiceOrder(numeroOs);
+    if (fetched) {
+      this.mockStore.ingestRawOrders([fetched]);
+      return this.mockStore.consultarDetalhesOS(String(fetched.numero || numeroOs));
+    }
+    return this.mockStore.consultarDetalhesOS(numeroOs);
   }
 
   private wrapResult<T>(
@@ -245,6 +312,10 @@ export class ErpClient {
     if (this.mode === 'mock') {
       return this.wrapResult('consultar_os', this.mockStore.consultarOS(numeroOs), start);
     }
+    if (this.useInovarFiscalLive) {
+      await this.ensureOrderInCache(numeroOs, options);
+      return this.wrapResult('consultar_os', this.mockStore.consultarOS(numeroOs), start);
+    }
     return this.executeHttp<OrdemServicoResumo>({
       operation: 'consultar_os',
       pathParams: { numero_os: numeroOs },
@@ -257,7 +328,7 @@ export class ErpClient {
     options?: RequestExecutionOptions,
   ): Promise<ErpOperationResult<OrdemServicoResumo[]>> {
     const start = Date.now();
-    if (this.mode === 'mock') {
+    if (this.mode === 'mock' || this.useInovarFiscalLive) {
       return this.wrapResult('listar_os_abertas', this.mockStore.listarOSAbertas(filtros), start);
     }
     return this.executeHttp<OrdemServicoResumo[]>({
@@ -272,7 +343,7 @@ export class ErpClient {
     options?: RequestExecutionOptions,
   ): Promise<ErpOperationResult<OrdemServicoResumo[]>> {
     const start = Date.now();
-    if (this.mode === 'mock') {
+    if (this.mode === 'mock' || this.useInovarFiscalLive) {
       return this.wrapResult('listar_todas_os', this.mockStore.listarTodasOS(filtros), start);
     }
     return this.executeHttp<OrdemServicoResumo[]>({
@@ -294,6 +365,10 @@ export class ErpClient {
         start,
       );
     }
+    if (this.useInovarFiscalLive) {
+      const detalhes = await this.ensureOrderInCache(numeroOs, options);
+      return this.wrapResult('consultar_detalhes_os', detalhes, start);
+    }
     return this.executeHttp<OrdemServicoDetalhada>({
       operation: 'consultar_detalhes_os',
       pathParams: { numero_os: numeroOs },
@@ -306,7 +381,7 @@ export class ErpClient {
     options?: RequestExecutionOptions,
   ): Promise<ErpOperationResult<EstatisticasBancada>> {
     const start = Date.now();
-    if (this.mode === 'mock') {
+    if (this.mode === 'mock' || this.useInovarFiscalLive) {
       return this.wrapResult(
         'consultar_estatisticas_bancada',
         this.mockStore.obterEstatisticasBancada(filtros),
@@ -325,7 +400,7 @@ export class ErpClient {
     options?: RequestExecutionOptions,
   ): Promise<ErpOperationResult<ProdutoERP[]>> {
     const start = Date.now();
-    if (this.mode === 'mock') {
+    if (this.mode === 'mock' || this.useInovarFiscalLive) {
       return this.wrapResult('listar_produtos', this.mockStore.listarProdutos(filtros), start);
     }
     return this.executeHttp<ProdutoERP[]>({
@@ -340,7 +415,7 @@ export class ErpClient {
     options?: RequestExecutionOptions,
   ): Promise<ErpOperationResult<ProdutoERP[]>> {
     const start = Date.now();
-    if (this.mode === 'mock') {
+    if (this.mode === 'mock' || this.useInovarFiscalLive) {
       return this.wrapResult(
         'buscar_produto_por_nome',
         this.mockStore.buscarProdutoPorNome(nome),
@@ -359,7 +434,7 @@ export class ErpClient {
     options?: RequestExecutionOptions,
   ): Promise<ErpOperationResult<ProdutoERP>> {
     const start = Date.now();
-    if (this.mode === 'mock') {
+    if (this.mode === 'mock' || this.useInovarFiscalLive) {
       return this.wrapResult(
         'consultar_produto_por_codigo',
         this.mockStore.consultarProdutoPorCodigo(codigo),
@@ -378,7 +453,7 @@ export class ErpClient {
     options?: RequestExecutionOptions,
   ): Promise<ErpOperationResult<EstoqueProduto>> {
     const start = Date.now();
-    if (this.mode === 'mock') {
+    if (this.mode === 'mock' || this.useInovarFiscalLive) {
       return this.wrapResult(
         'consultar_estoque',
         this.mockStore.consultarEstoque(produtoId),
@@ -404,6 +479,10 @@ export class ErpClient {
         start,
       );
     }
+    if (this.useInovarFiscalLive) {
+      const detalhes = await this.ensureOrderInCache(numeroOs, options);
+      return this.wrapResult('consultar_total_os', detalhes.totais, start);
+    }
     return this.executeHttp<TotaisOS>({
       operation: 'consultar_total_os',
       pathParams: { numero_os: numeroOs },
@@ -426,6 +505,10 @@ export class ErpClient {
     if (this.mode === 'mock') {
       return this.wrapResult('listar_itens_os', this.mockStore.listarItensOS(numeroOs), start);
     }
+    if (this.useInovarFiscalLive) {
+      await this.ensureOrderInCache(numeroOs, options);
+      return this.wrapResult('listar_itens_os', this.mockStore.listarItensOS(numeroOs), start);
+    }
     return this.executeHttp({
       operation: 'listar_itens_os',
       pathParams: { numero_os: numeroOs },
@@ -437,7 +520,7 @@ export class ErpClient {
     options?: RequestExecutionOptions,
   ): Promise<ErpOperationResult<ServicoERP[]>> {
     const start = Date.now();
-    if (this.mode === 'mock') {
+    if (this.mode === 'mock' || this.useInovarFiscalLive) {
       return this.wrapResult('listar_servicos', this.mockStore.buscarServicos(), start);
     }
     return this.executeHttp<ServicoERP[]>({
@@ -451,7 +534,7 @@ export class ErpClient {
     options?: RequestExecutionOptions,
   ): Promise<ErpOperationResult<ServicoERP[]>> {
     const start = Date.now();
-    if (this.mode === 'mock') {
+    if (this.mode === 'mock' || this.useInovarFiscalLive) {
       return this.wrapResult('buscar_servico_por_nome', this.mockStore.buscarServicos(nome), start);
     }
     return this.executeHttp<ServicoERP[]>({
@@ -462,7 +545,7 @@ export class ErpClient {
   }
 
   public async buscarServicosCatalogo(termo?: string): Promise<ServicoERP[]> {
-    if (this.mode === 'mock') {
+    if (this.mode === 'mock' || this.useInovarFiscalLive) {
       return this.mockStore.buscarServicos(termo);
     }
     return [];
@@ -485,6 +568,12 @@ export class ErpClient {
         start,
         200,
         options?.idempotencyKey,
+      );
+    }
+    if (this.useInovarFiscalLive) {
+      throw new ErpValidationError(
+        'alterar_status_os',
+        'A alteração de situação/status da OS ainda não é suportada pela API do InovarFiscal. Por favor, altere o status diretamente no painel do ERP.',
       );
     }
     return this.executeHttp<OrdemServicoResumo>({
@@ -512,6 +601,46 @@ export class ErpClient {
         options?.idempotencyKey,
       );
     }
+    if (this.useInovarFiscalLive) {
+      let codigo = produtoId.replace(/^PROD-/i, '').trim();
+      let prodMeta: ProdutoERP | null = null;
+      try {
+        prodMeta = this.mockStore.consultarProdutoPorCodigo(produtoId);
+        codigo = prodMeta.codigo;
+      } catch {
+        // usa o próprio código informado
+      }
+
+      const { updatedOrder } = await this.mcpClient.editServiceOrder(
+        {
+          numero: numeroOs,
+          adicionarItens: [{ codigo, quantidade }],
+        },
+        'adicionar_produto_os',
+        { timeoutMs: options?.timeoutMs },
+      );
+
+      const refreshed = await this.refreshOrderAfterEdit(numeroOs, updatedOrder);
+      const matched =
+        [...refreshed.produtos].reverse().find((p) => p.codigo === codigo) ?? {
+          item_id: `ITEM-P-${numeroOs}-${Date.now()}`,
+          produto_id: prodMeta?.produto_id ?? `PROD-${codigo}`,
+          codigo,
+          nome: prodMeta?.nome ?? `Produto ${codigo}`,
+          unidade: prodMeta?.unidade ?? 'UN',
+          quantidade,
+          preco_unitario: prodMeta?.preco_venda ?? precoUnitarioCustom ?? 0,
+          subtotal: (prodMeta?.preco_venda ?? precoUnitarioCustom ?? 0) * quantidade,
+        };
+
+      return this.wrapResult(
+        'adicionar_produto_os',
+        { item_adicionado: matched, totais: refreshed.totais },
+        start,
+        200,
+        options?.idempotencyKey,
+      );
+    }
     return this.executeHttp<{ item_adicionado: ItemProdutoOS; totais: TotaisOS }>({
       operation: 'adicionar_produto_os',
       pathParams: { numero_os: numeroOs },
@@ -530,6 +659,41 @@ export class ErpClient {
       return this.wrapResult(
         'remover_produto_os',
         this.mockStore.removerProdutoOS(numeroOs, itemId),
+        start,
+        200,
+        options?.idempotencyKey,
+      );
+    }
+    if (this.useInovarFiscalLive) {
+      const os = await this.ensureOrderInCache(numeroOs, options);
+      const itemAlvo = os.produtos.find(
+        (p) => p.item_id === itemId || p.produto_id === itemId || p.codigo === itemId,
+      );
+      if (!itemAlvo) {
+        throw new ErpNotFoundError(
+          'remover_produto_os',
+          `Item de produto '${itemId}' não encontrado na OS ${numeroOs}.`,
+        );
+      }
+
+      const { updatedOrder } = await this.mcpClient.editServiceOrder(
+        {
+          numero: numeroOs,
+          removerItens: [
+            {
+              ...(itemAlvo.seq ? { seq: itemAlvo.seq } : {}),
+              codigo: itemAlvo.codigo,
+            },
+          ],
+        },
+        'remover_produto_os',
+        { timeoutMs: options?.timeoutMs },
+      );
+
+      const refreshed = await this.refreshOrderAfterEdit(numeroOs, updatedOrder);
+      return this.wrapResult(
+        'remover_produto_os',
+        { item_removido: itemAlvo, totais: refreshed.totais },
         start,
         200,
         options?.idempotencyKey,
@@ -559,6 +723,48 @@ export class ErpClient {
         options?.idempotencyKey,
       );
     }
+    if (this.useInovarFiscalLive) {
+      const servs = this.mockStore.buscarServicos();
+      const servMeta = servs.find((s) => s.servico_id === servicoId || s.codigo === servicoId);
+      const codigo = servMeta ? servMeta.codigo : servicoId.replace(/^SRV-/i, '').trim();
+
+      const { updatedOrder } = await this.mcpClient.editServiceOrder(
+        {
+          numero: numeroOs,
+          adicionarItens: [
+            {
+              codigo,
+              quantidade,
+              ...(valorUnitarioCustom !== undefined && valorUnitarioCustom > 0
+                ? { valorUnitario: valorUnitarioCustom }
+                : {}),
+            },
+          ],
+        },
+        'adicionar_servico_os',
+        { timeoutMs: options?.timeoutMs },
+      );
+
+      const refreshed = await this.refreshOrderAfterEdit(numeroOs, updatedOrder);
+      const matched =
+        [...refreshed.servicos].reverse().find((s) => s.codigo === codigo) ?? {
+          item_id: `ITEM-S-${numeroOs}-${Date.now()}`,
+          servico_id: servMeta?.servico_id ?? `SRV-${codigo}`,
+          codigo,
+          descricao: servMeta?.descricao ?? `Serviço ${codigo}`,
+          quantidade,
+          valor_unitario: valorUnitarioCustom ?? servMeta?.valor_padrao ?? 0,
+          subtotal: (valorUnitarioCustom ?? servMeta?.valor_padrao ?? 0) * quantidade,
+        };
+
+      return this.wrapResult(
+        'adicionar_servico_os',
+        { item_adicionado: matched, totais: refreshed.totais },
+        start,
+        200,
+        options?.idempotencyKey,
+      );
+    }
     return this.executeHttp<{ item_adicionado: ItemServicoOS; totais: TotaisOS }>({
       operation: 'adicionar_servico_os',
       pathParams: { numero_os: numeroOs },
@@ -577,6 +783,41 @@ export class ErpClient {
       return this.wrapResult(
         'remover_servico_os',
         this.mockStore.removerServicoOS(numeroOs, itemId),
+        start,
+        200,
+        options?.idempotencyKey,
+      );
+    }
+    if (this.useInovarFiscalLive) {
+      const os = await this.ensureOrderInCache(numeroOs, options);
+      const itemAlvo = os.servicos.find(
+        (s) => s.item_id === itemId || s.servico_id === itemId || s.codigo === itemId,
+      );
+      if (!itemAlvo) {
+        throw new ErpNotFoundError(
+          'remover_servico_os',
+          `Item de serviço '${itemId}' não encontrado na OS ${numeroOs}.`,
+        );
+      }
+
+      const { updatedOrder } = await this.mcpClient.editServiceOrder(
+        {
+          numero: numeroOs,
+          removerItens: [
+            {
+              ...(itemAlvo.seq ? { seq: itemAlvo.seq } : {}),
+              codigo: itemAlvo.codigo,
+            },
+          ],
+        },
+        'remover_servico_os',
+        { timeoutMs: options?.timeoutMs },
+      );
+
+      const refreshed = await this.refreshOrderAfterEdit(numeroOs, updatedOrder);
+      return this.wrapResult(
+        'remover_servico_os',
+        { item_removido: itemAlvo, totais: refreshed.totais },
         start,
         200,
         options?.idempotencyKey,
@@ -609,6 +850,81 @@ export class ErpClient {
       return this.wrapResult(
         'editar_item_os',
         this.mockStore.editarItemOS(numeroOs, itemIdOuNomeOuCodigo, params),
+        start,
+        200,
+        options?.idempotencyKey,
+      );
+    }
+    if (this.useInovarFiscalLive) {
+      const os = await this.ensureOrderInCache(numeroOs, options);
+      const termo = itemIdOuNomeOuCodigo.trim().toLowerCase();
+
+      const prod = os.produtos.find(
+        (p) =>
+          p.item_id.toLowerCase() === termo ||
+          p.produto_id.toLowerCase() === termo ||
+          p.codigo.toLowerCase() === termo ||
+          p.nome.toLowerCase().includes(termo),
+      );
+      const serv = !prod
+        ? os.servicos.find(
+            (s) =>
+              s.item_id.toLowerCase() === termo ||
+              s.servico_id.toLowerCase() === termo ||
+              s.codigo.toLowerCase() === termo ||
+              s.descricao.toLowerCase().includes(termo),
+          )
+        : undefined;
+
+      if (!prod && !serv) {
+        throw new ErpNotFoundError(
+          'editar_item_os',
+          `Item '${itemIdOuNomeOuCodigo}' não encontrado na OS ${numeroOs}.`,
+        );
+      }
+
+      if (prod && params.novoValorUnitario !== undefined && params.novoValorUnitario !== prod.preco_unitario) {
+        throw new ErpValidationError(
+          'editar_item_os',
+          'No InovarFiscal ERP não é permitido alterar o valor unitário de produtos na OS, apenas a quantidade. Para serviços, o valor unitário pode ser editado.',
+        );
+      }
+
+      const target = prod ?? serv!;
+      const tipo: 'produto' | 'servico' = prod ? 'produto' : 'servico';
+
+      const { updatedOrder } = await this.mcpClient.editServiceOrder(
+        {
+          numero: numeroOs,
+          alterarItens: [
+            {
+              ...(target.seq ? { seq: target.seq } : {}),
+              codigo: target.codigo,
+              ...(params.novaQuantidade !== undefined ? { quantidade: params.novaQuantidade } : {}),
+              ...(tipo === 'servico' && params.novoValorUnitario !== undefined
+                ? { valorUnitario: params.novoValorUnitario }
+                : {}),
+            },
+          ],
+        },
+        'editar_item_os',
+        { timeoutMs: options?.timeoutMs },
+      );
+
+      const refreshed = await this.refreshOrderAfterEdit(numeroOs, updatedOrder);
+      const refreshedList = tipo === 'produto' ? refreshed.produtos : refreshed.servicos;
+      const updatedItem =
+        refreshedList.find(
+          (i) => (target.seq && i.seq === target.seq) || i.codigo === target.codigo,
+        ) ?? target;
+
+      return this.wrapResult(
+        'editar_item_os',
+        {
+          item_atualizado: updatedItem,
+          tipo,
+          totais: refreshed.totais,
+        },
         start,
         200,
         options?.idempotencyKey,

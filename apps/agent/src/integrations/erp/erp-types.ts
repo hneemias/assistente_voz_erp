@@ -17,6 +17,7 @@ export type StatusOS =
 
 export interface ItemProdutoOS {
   item_id: string;
+  seq?: string;
   produto_id: string;
   codigo: string;
   nome: string;
@@ -28,6 +29,7 @@ export interface ItemProdutoOS {
 
 export interface ItemServicoOS {
   item_id: string;
+  seq?: string;
   servico_id: string;
   codigo: string;
   descricao: string;

@@ -9,6 +9,8 @@ import { z } from 'zod';
 import { ERP_ENDPOINTS_CONFIG } from './config/erp-endpoints.ts';
 import { env } from './config/env.ts';
 import { defaultErpClient } from './integrations/erp/erp-client.ts';
+import { defaultInovarFiscalMcpClient } from './integrations/erp/inovar-fiscal-mcp-client.ts';
+import { inovarFiscalSyncService } from './services/inovar-fiscal-sync.ts';
 import { logger } from './utils/logger.ts';
 import { metrics } from './utils/metrics.ts';
 
@@ -41,10 +43,11 @@ export function createApiServer(): Express {
       timestamp: new Date().toISOString(),
       erp: {
         mode: env.ERP_MODE,
-        baseUrl: env.ERP_API_BASE_URL,
+        baseUrl: env.INOVAR_FISCAL_API_URL || env.ERP_API_BASE_URL,
+        mcpUrl: defaultInovarFiscalMcpClient.url,
         productionReady:
-          env.ERP_MODE === 'live' &&
-          Object.values(ERP_ENDPOINTS_CONFIG).every((e) => e.contractStatus === 'CONFIGURED'),
+          env.ERP_MODE === 'live' && defaultInovarFiscalMcpClient.isConfigured(),
+        sync: inovarFiscalSyncService.getStatus(),
       },
       aiProviders: {
         llmProvider: env.LLM_PROVIDER,
@@ -154,15 +157,38 @@ export function createApiServer(): Express {
       description: ep.description,
     }));
 
-    const sampleOrders =
-      defaultErpClient.mode === 'mock' ? defaultErpClient.mockStore.listarTodasOS() : [];
+    const sampleOrders = defaultErpClient.mockStore.listarTodasOS();
 
     res.json({
       erpMode: env.ERP_MODE,
-      baseUrl: env.ERP_API_BASE_URL,
+      baseUrl: env.INOVAR_FISCAL_API_URL || env.ERP_API_BASE_URL,
+      mcpUrl: defaultInovarFiscalMcpClient.url,
+      sync: inovarFiscalSyncService.getStatus(),
       endpoints,
       sampleOrders,
     });
+  });
+
+  // 4.1. Gatilho manual de sincronização com o InovarFiscal ERP
+  app.post('/api/erp/sync', async (req: Request, res: Response) => {
+    try {
+      const { startDate, endDate, numeroOs } = (req.body ?? {}) as {
+        startDate?: string;
+        endDate?: string;
+        numeroOs?: string;
+      };
+      const result = await inovarFiscalSyncService.triggerSync({
+        startDate,
+        endDate,
+        numeroOs,
+      });
+      res.json(result);
+    } catch (err) {
+      logger.error({ err }, 'Erro ao disparar sincronização manual do ERP');
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Erro ao sincronizar com o InovarFiscal ERP.',
+      });
+    }
   });
 
   // 5. Healthcheck simples para proxies e monitoramento de deploy (Render, AWS, GCP)
@@ -213,8 +239,9 @@ if (!process.env.VITEST) {
   const port = Number(process.env.PORT) || env.PORT;
   app.listen(port, host, () => {
     logger.info(
-      { port, host, erpMode: env.ERP_MODE },
+      { port, host, erpMode: env.ERP_MODE, inovarFiscalUrl: env.INOVAR_FISCAL_API_URL },
       `Servidor auxiliar de Tokens, Interface Web e Observabilidade rodando em http://${host}:${port}`,
     );
+    inovarFiscalSyncService.startAutoSync();
   });
 }

@@ -32,7 +32,7 @@ export const ERP_ENDPOINTS_CONFIG: Record<ErpOperationName, ErpEndpointDefinitio
     isMutation: false,
     supportsIdempotencyKey: false,
     timeoutMs: 6000,
-    contractStatus: 'PENDING_CONTRACT',
+    contractStatus: 'CONFIGURED',
     description: 'Consulta resumo e status atual de uma Ordem de Serviço pelo número.',
   },
   listar_os_abertas: {
@@ -42,7 +42,7 @@ export const ERP_ENDPOINTS_CONFIG: Record<ErpOperationName, ErpEndpointDefinitio
     isMutation: false,
     supportsIdempotencyKey: false,
     timeoutMs: 8000,
-    contractStatus: 'PENDING_CONTRACT',
+    contractStatus: 'CONFIGURED',
     description: 'Lista ordens de serviço em aberto com filtros opcionais (dias aberta, aguardando peça).',
   },
   listar_todas_os: {
@@ -52,7 +52,7 @@ export const ERP_ENDPOINTS_CONFIG: Record<ErpOperationName, ErpEndpointDefinitio
     isMutation: false,
     supportsIdempotencyKey: false,
     timeoutMs: 8000,
-    contractStatus: 'PENDING_CONTRACT',
+    contractStatus: 'CONFIGURED',
     description: 'Lista todas as ordens de serviço com filtros de status, período ou cliente.',
   },
   consultar_detalhes_os: {
@@ -62,7 +62,7 @@ export const ERP_ENDPOINTS_CONFIG: Record<ErpOperationName, ErpEndpointDefinitio
     isMutation: false,
     supportsIdempotencyKey: false,
     timeoutMs: 6000,
-    contractStatus: 'PENDING_CONTRACT',
+    contractStatus: 'CONFIGURED',
     description: 'Consulta detalhes completos da OS incluindo cabeçalho, produtos, serviços e totais.',
   },
   consultar_estatisticas_bancada: {
@@ -72,7 +72,7 @@ export const ERP_ENDPOINTS_CONFIG: Record<ErpOperationName, ErpEndpointDefinitio
     isMutation: false,
     supportsIdempotencyKey: false,
     timeoutMs: 6000,
-    contractStatus: 'PENDING_CONTRACT',
+    contractStatus: 'CONFIGURED',
     description: 'Calcula rankings e agregações estatísticas das OS (produtos mais usados, serviços mais frequentes, totais e contagem por status).',
   },
   listar_produtos: {
@@ -142,7 +142,7 @@ export const ERP_ENDPOINTS_CONFIG: Record<ErpOperationName, ErpEndpointDefinitio
     isMutation: false,
     supportsIdempotencyKey: false,
     timeoutMs: 6000,
-    contractStatus: 'PENDING_CONTRACT',
+    contractStatus: 'CONFIGURED',
     description: 'Consulta os totais financeiros (produtos, serviços, descontos e total líquido) da OS.',
   },
   listar_itens_os: {
@@ -152,7 +152,7 @@ export const ERP_ENDPOINTS_CONFIG: Record<ErpOperationName, ErpEndpointDefinitio
     isMutation: false,
     supportsIdempotencyKey: false,
     timeoutMs: 6000,
-    contractStatus: 'PENDING_CONTRACT',
+    contractStatus: 'CONFIGURED',
     description: 'Lista todos os produtos e serviços vinculados a uma Ordem de Serviço.',
   },
 
@@ -176,7 +176,7 @@ export const ERP_ENDPOINTS_CONFIG: Record<ErpOperationName, ErpEndpointDefinitio
     isMutation: true,
     supportsIdempotencyKey: true,
     timeoutMs: 8000,
-    contractStatus: 'PENDING_CONTRACT',
+    contractStatus: 'CONFIGURED',
     description: 'Adiciona um produto e quantidade a uma Ordem de Serviço.',
   },
   remover_produto_os: {
@@ -186,7 +186,7 @@ export const ERP_ENDPOINTS_CONFIG: Record<ErpOperationName, ErpEndpointDefinitio
     isMutation: true,
     supportsIdempotencyKey: true,
     timeoutMs: 8000,
-    contractStatus: 'PENDING_CONTRACT',
+    contractStatus: 'CONFIGURED',
     description: 'Remove um item de produto específico de uma Ordem de Serviço.',
   },
   adicionar_servico_os: {
@@ -196,7 +196,7 @@ export const ERP_ENDPOINTS_CONFIG: Record<ErpOperationName, ErpEndpointDefinitio
     isMutation: true,
     supportsIdempotencyKey: true,
     timeoutMs: 8000,
-    contractStatus: 'PENDING_CONTRACT',
+    contractStatus: 'CONFIGURED',
     description: 'Adiciona um serviço e quantidade a uma Ordem de Serviço.',
   },
   remover_servico_os: {
@@ -206,7 +206,7 @@ export const ERP_ENDPOINTS_CONFIG: Record<ErpOperationName, ErpEndpointDefinitio
     isMutation: true,
     supportsIdempotencyKey: true,
     timeoutMs: 8000,
-    contractStatus: 'PENDING_CONTRACT',
+    contractStatus: 'CONFIGURED',
     description: 'Remove um item de serviço específico de uma Ordem de Serviço.',
   },
   editar_item_os: {
@@ -216,7 +216,7 @@ export const ERP_ENDPOINTS_CONFIG: Record<ErpOperationName, ErpEndpointDefinitio
     isMutation: true,
     supportsIdempotencyKey: true,
     timeoutMs: 8000,
-    contractStatus: 'PENDING_CONTRACT',
+    contractStatus: 'CONFIGURED',
     description: 'Edita a quantidade e/ou o valor unitário de um produto ou serviço na OS.',
   },
 };
