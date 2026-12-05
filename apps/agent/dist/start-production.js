@@ -857,7 +857,7 @@ import { EventEmitter } from "node:events";
 var announcementsQueue = [];
 var activeSession = null;
 var idleSinceTimestamp = null;
-var IDLE_DEBOUNCE_MS = 2500;
+var IDLE_DEBOUNCE_MS = 1200;
 function queueIdleAnnouncement(message) {
   logger.info({ message }, "[IdleNotifier] Mensagem adicionada \xE0 fila de avisos IDLE");
   announcementsQueue.push(message);
@@ -868,7 +868,7 @@ function triggerIdleCheck() {
     idleSinceTimestamp = null;
     return;
   }
-  const isAgentIdle = activeSession.agentState === "idle";
+  const isAgentIdle = activeSession.agentState === "idle" || activeSession.agentState === "listening";
   const isUserSilent = activeSession.userState !== "speaking";
   if (!isAgentIdle || !isUserSilent) {
     idleSinceTimestamp = null;

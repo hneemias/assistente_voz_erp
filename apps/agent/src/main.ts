@@ -79,7 +79,7 @@ export default defineAgent({
       tts: providers.ttsInstance,
       userData,
       turnHandling: {
-        turnDetection: new inference.TurnDetector(),
+        turnDetection: 'vad',
         interruption: {
           enabled: true,
         },

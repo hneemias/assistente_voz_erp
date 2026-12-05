@@ -6,7 +6,7 @@ let activeSession: voice.AgentSession<any> | null = null;
 let idleCheckInterval: NodeJS.Timeout | null = null;
 let idleSinceTimestamp: number | null = null;
 
-const IDLE_DEBOUNCE_MS = 2500; // 2.5 segundos de silêncio e ociosidade contínuos
+const IDLE_DEBOUNCE_MS = 1200; // 1.2 segundos de silêncio e ociosidade contínuos
 
 export function queueIdleAnnouncement(message: string): void {
   logger.info({ message }, '[IdleNotifier] Mensagem adicionada à fila de avisos IDLE');
@@ -43,7 +43,8 @@ function triggerIdleCheck(): void {
     return;
   }
 
-  const isAgentIdle = activeSession.agentState === 'idle';
+  const isAgentIdle =
+    activeSession.agentState === 'idle' || activeSession.agentState === 'listening';
   const isUserSilent = activeSession.userState !== 'speaking';
 
   if (!isAgentIdle || !isUserSilent) {

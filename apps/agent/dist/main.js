@@ -4,7 +4,6 @@ import {
   ServerOptions,
   cli,
   defineAgent,
-  inference as inference2,
   voice as voice3
 } from "@livekit/agents";
 import * as silero from "@livekit/agents-plugin-silero";
@@ -827,7 +826,7 @@ var announcementsQueue = [];
 var activeSession = null;
 var idleCheckInterval = null;
 var idleSinceTimestamp = null;
-var IDLE_DEBOUNCE_MS = 2500;
+var IDLE_DEBOUNCE_MS = 1200;
 function queueIdleAnnouncement(message) {
   logger.info({ message }, "[IdleNotifier] Mensagem adicionada \xE0 fila de avisos IDLE");
   announcementsQueue.push(message);
@@ -857,7 +856,7 @@ function triggerIdleCheck() {
     idleSinceTimestamp = null;
     return;
   }
-  const isAgentIdle = activeSession.agentState === "idle";
+  const isAgentIdle = activeSession.agentState === "idle" || activeSession.agentState === "listening";
   const isUserSilent = activeSession.userState !== "speaking";
   if (!isAgentIdle || !isUserSilent) {
     idleSinceTimestamp = null;
@@ -8650,7 +8649,7 @@ var main_default = defineAgent({
       tts: providers.ttsInstance,
       userData,
       turnHandling: {
-        turnDetection: new inference2.TurnDetector(),
+        turnDetection: "vad",
         interruption: {
           enabled: true
         },
