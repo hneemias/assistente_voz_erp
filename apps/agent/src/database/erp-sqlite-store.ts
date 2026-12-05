@@ -167,17 +167,12 @@ export class ErpSqliteStore {
 
     this.db = new DatabaseSync(this.dbPath);
     this.initTables();
-    this.seedCatalog();
 
-    // Em modo MOCK ou testes, popula com o histórico local de demonstração se o cache estiver zerado.
-    // Em modo LIVE, os dados reais chegam diretamente da API/MCP do InovarFiscal.
-    if ((isTestEnv || env.ERP_MODE === 'mock') && this.getCount() === 0) {
-      if (realOrdersData && Array.isArray((realOrdersData as any).result)) {
-        this.ingestRawOrders((realOrdersData as any).result);
-      }
-    }
-
+    // Em produção (live), a base SQLite inicia limpa e é populada exclusivamente
+    // com os dados reais sincronizados do InovarFiscal ERP.
+    // Fixtures de demonstração são carregadas apenas na suíte de testes automatizados (VITEST).
     if (isTestEnv) {
+      this.seedCatalog();
       this.seedTestFixtures();
     }
   }
@@ -318,7 +313,9 @@ export class ErpSqliteStore {
       DELETE FROM ordens_servico;
       DELETE FROM sync_history;
     `);
-    this.seedCatalog();
+    if (isTestEnv) {
+      this.seedCatalog();
+    }
   }
 
   public seedTestFixtures(): void {

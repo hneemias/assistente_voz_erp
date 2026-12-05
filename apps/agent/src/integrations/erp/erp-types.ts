@@ -234,7 +234,16 @@ export type ErpOperationName =
   | 'remover_produto_os'
   | 'adicionar_servico_os'
   | 'remover_servico_os'
-  | 'editar_item_os';
+  | 'editar_item_os'
+  | 'buscar_cliente'
+  | 'consultar_metadados_erp'
+  | 'criar_os'
+  | 'consultar_pedido_venda'
+  | 'listar_pedidos_venda'
+  | 'criar_pedido_venda'
+  | 'editar_pedido_venda'
+  | 'alterar_status_pedido_venda'
+  | 'listar_nfe';
 
 export interface ErpResponseMetadata {
   operation: ErpOperationName;
@@ -245,6 +254,8 @@ export interface ErpResponseMetadata {
   timestamp: string;
   idempotencyKey?: string;
   warning?: string;
+  queued?: boolean;
+  jobId?: string;
 }
 
 export interface ErpOperationResult<T> {

@@ -12,6 +12,7 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(3001),
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
+  PUBLIC_BASE_URL: z.string().default(''),
   LOG_LEVEL: z.enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'silent']).default('info'),
 
   // LiveKit
@@ -20,8 +21,8 @@ const envSchema = z.object({
   LIVEKIT_API_SECRET: z.string().default('secret'),
   LIVEKIT_AGENT_NAME: z.string().default('erp-voice-assistant'),
 
-  // ERP Integration
-  ERP_MODE: z.enum(['mock', 'live']).default('mock'),
+  // ERP Integration (sempre live por padrão; modo mock apenas quando explicitamente solicitado em testes)
+  ERP_MODE: z.enum(['mock', 'live']).default('live'),
   ERP_API_BASE_URL: z.string().default('https://inovarfiscal.hneemias.cloud'),
   INOVAR_FISCAL_API_URL: z.string().default('https://inovarfiscal.hneemias.cloud'),
   INOVAR_FISCAL_MCP_URL: z.string().default(''),

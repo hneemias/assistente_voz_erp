@@ -12,6 +12,17 @@ import {
   defaultInovarFiscalMcpClient,
   InovarFiscalMcpClient,
 } from './inovar-fiscal-mcp-client.ts';
+import {
+  defaultInovarFiscalHttpClient,
+  extractOrdersFromJobResult,
+  InovarFiscalHttpClient,
+  type CreateSalesOrderInput,
+  type CreateServiceOrderInput,
+  type EditSalesOrderInput,
+  type InovarFiscalMetadataResponse,
+  type InovarFiscalSearchClientsResponse,
+  type InovarFiscalStatusesResponse,
+} from './inovar-fiscal-http-client.ts';
 import { defaultMockStore, type ErpMockStore } from './erp-mock-adapter.ts';
 import type {
   ErpOperationName,
@@ -36,6 +47,7 @@ export interface ErpClientOptions {
   timeoutMs?: number;
   mockStore?: ErpMockStore;
   mcpClient?: InovarFiscalMcpClient;
+  httpClient?: InovarFiscalHttpClient;
   fetchImpl?: typeof fetch;
   allowUnconfiguredLiveEndpoints?: boolean;
 }
@@ -52,6 +64,8 @@ export class ErpClient {
   private readonly defaultTimeoutMs: number;
   public readonly mockStore: ErpMockStore;
   public readonly mcpClient: InovarFiscalMcpClient;
+  public readonly httpClient: InovarFiscalHttpClient;
+  private readonly preferSyncMcp: boolean;
   private readonly fetchImpl: typeof fetch;
   private readonly allowUnconfiguredLiveEndpoints: boolean;
 
@@ -62,6 +76,7 @@ export class ErpClient {
     this.mockStore = options?.mockStore ?? defaultMockStore;
     this.fetchImpl = options?.fetchImpl ?? globalThis.fetch;
     this.allowUnconfiguredLiveEndpoints = options?.allowUnconfiguredLiveEndpoints ?? false;
+    this.preferSyncMcp = Boolean(options?.mcpClient && !options?.httpClient);
     this.mcpClient =
       options?.mcpClient ??
       (options?.fetchImpl || options?.timeoutMs
@@ -70,14 +85,38 @@ export class ErpClient {
             fetchImpl: this.fetchImpl,
           })
         : defaultInovarFiscalMcpClient);
+    this.httpClient =
+      options?.httpClient ??
+      (options?.fetchImpl || options?.baseUrl
+        ? new InovarFiscalHttpClient({
+            baseUrl: this.baseUrl,
+            fetchImpl: this.fetchImpl,
+          })
+        : defaultInovarFiscalHttpClient);
   }
 
   private get useInovarFiscalLive(): boolean {
     return this.mode === 'live' && !this.allowUnconfiguredLiveEndpoints;
   }
 
+  private get useAsyncHttpLive(): boolean {
+    return this.useInovarFiscalLive && !this.preferSyncMcp;
+  }
+
+  private mapStatusToInovarSlug(status: StatusOS): string {
+    const s = String(status).toLowerCase().trim();
+    if (s === 'aberta' || s === 'em_aberto') return 'em_aberto';
+    if (s === 'em_andamento' || s === 'em_processo') return 'em_processo';
+    if (s === 'em_processo_terceiros' || s === 'em_processo_de_terceiros') return 'em_processo_de_terceiros';
+    if (s === 'aguardando_pecas' || s === 'aguardando_peca') return 'aguardando_peca';
+    if (s === 'aguardando_aprovacao' || s === 'aguardando_autorizacao') return 'aguardando_autorizacao';
+    if (s === 'concluida' || s === 'concluido') return 'concluido';
+    return s;
+  }
+
   /**
-   * Busca uma OS no cache SQLite local; em modo live, faz cache-through direto no InovarFiscal MCP.
+   * Busca uma OS no cache SQLite local; em modo live, se não existir no cache,
+   * dispara busca assíncrona via HTTP API (sem bloquear 14s no MCP) ou usa MCP se injetado em testes.
    */
   private async ensureOrderInCache(
     numeroOs: string,
@@ -89,6 +128,29 @@ export class ErpClient {
       if (!(err instanceof ErpNotFoundError) || !this.useInovarFiscalLive) {
         throw err;
       }
+
+      if (this.useAsyncHttpLive) {
+        const job = await this.httpClient.enqueueGetServiceOrder(numeroOs, {
+          signal: options?.signal,
+        });
+        this.httpClient.trackJobInBackground({
+          jobId: job.jobId,
+          label: `busca da OS ${numeroOs}`,
+          onCompleted: (result) => {
+            const orders = extractOrdersFromJobResult(result);
+            if (orders.length > 0) {
+              this.mockStore.ingestRawOrders(orders);
+              return `Só para avisar: carreguei a OS ${numeroOs} do Inovar Fiscal e ela já está disponível aqui na bancada.`;
+            }
+            return `Concluí a busca no Inovar Fiscal, mas a OS ${numeroOs} não foi encontrada no sistema.`;
+          },
+        });
+        throw new ErpNotFoundError(
+          'consultar_os',
+          `A OS ${numeroOs} ainda não está no cache local. Já disparei a busca dela no Inovar Fiscal em segundo plano e te aviso assim que carregar.`,
+        );
+      }
+
       const rawOrder = await this.mcpClient.getServiceOrder(numeroOs, {
         signal: options?.signal,
         timeoutMs: options?.timeoutMs,
@@ -129,6 +191,7 @@ export class ErpClient {
     startTime: number,
     httpStatus = 200,
     idempotencyKey?: string,
+    extra?: { queued?: boolean; jobId?: string },
   ): ErpOperationResult<T> {
     const def = getEndpointDefinition(operation);
     const durationMs = Math.max(1, Date.now() - startTime);
@@ -143,6 +206,8 @@ export class ErpClient {
         durationMs,
         timestamp: new Date().toISOString(),
         idempotencyKey,
+        queued: extra?.queued,
+        jobId: extra?.jobId,
         warning:
           this.mode === 'mock'
             ? 'ATENÇÃO: Operação executada no ambiente MOCK local. Contratos REST reais do ERP estão pendentes em config/erp-endpoints.ts.'
@@ -571,9 +636,54 @@ export class ErpClient {
       );
     }
     if (this.useInovarFiscalLive) {
+      const slug = this.mapStatusToInovarSlug(status);
+      if (slug === 'finalizado') {
+        throw new ErpValidationError(
+          'alterar_status_os',
+          'O status Finalizado não pode ser aplicado via API no InovarFiscal. Para finalizar com pagamento, faça diretamente no painel do ERP.',
+        );
+      }
+
+      if (this.useAsyncHttpLive) {
+        const os = await this.ensureOrderInCache(numeroOs, options);
+        const currentSlug = this.mapStatusToInovarSlug(os.status);
+        if (currentSlug === 'finalizado' || currentSlug === 'cancelada') {
+          throw new ErpValidationError(
+            'alterar_status_os',
+            `A OS ${numeroOs} está ${os.status} e não pode ter o status alterado (documento bloqueado).`,
+          );
+        }
+
+        const job = await this.httpClient.enqueueUpdateServiceOrderStatus(numeroOs, slug);
+        this.httpClient.trackJobInBackground({
+          jobId: job.jobId,
+          label: `alteração de status da OS ${numeroOs}`,
+          onCompleted: (result) => {
+            const orders = extractOrdersFromJobResult(result);
+            if (orders.length > 0) {
+              this.mockStore.ingestRawOrders(orders);
+            } else {
+              try {
+                this.mockStore.alterarStatusOS(numeroOs, status);
+              } catch {}
+            }
+            return `Só para avisar: o status da OS ${numeroOs} foi atualizado no Inovar Fiscal com sucesso.`;
+          },
+        });
+
+        return this.wrapResult(
+          'alterar_status_os',
+          { ...os, status },
+          start,
+          202,
+          options?.idempotencyKey,
+          { queued: true, jobId: job.jobId },
+        );
+      }
+
       throw new ErpValidationError(
         'alterar_status_os',
-        'A alteração de situação/status da OS ainda não é suportada pela API do InovarFiscal. Por favor, altere o status diretamente no painel do ERP.',
+        'A alteração de situação/status da OS requer a API HTTP assíncrona do InovarFiscal.',
       );
     }
     return this.executeHttp<OrdemServicoResumo>({
@@ -609,6 +719,48 @@ export class ErpClient {
         codigo = prodMeta.codigo;
       } catch {
         // usa o próprio código informado
+      }
+
+      if (this.useAsyncHttpLive) {
+        const os = await this.ensureOrderInCache(numeroOs, options);
+        const job = await this.httpClient.enqueueEditServiceOrder(
+          {
+            numero: numeroOs,
+            adicionarItens: [{ codigo, quantidade }],
+          },
+          'adicionar_produto_os',
+        );
+        this.httpClient.trackJobInBackground({
+          jobId: job.jobId,
+          label: `inclusão do produto ${codigo} na OS ${numeroOs}`,
+          onCompleted: (result) => {
+            const orders = extractOrdersFromJobResult(result);
+            if (orders.length > 0) {
+              this.mockStore.ingestRawOrders(orders);
+            }
+            return `Só para avisar: a inclusão do produto na OS ${numeroOs} foi concluída no Inovar Fiscal.`;
+          },
+        });
+
+        const previewItem: ItemProdutoOS = {
+          item_id: `ITEM-P-${numeroOs}-${Date.now()}`,
+          produto_id: prodMeta?.produto_id ?? `PROD-${codigo}`,
+          codigo,
+          nome: prodMeta?.nome ?? `Produto ${codigo}`,
+          unidade: prodMeta?.unidade ?? 'UN',
+          quantidade,
+          preco_unitario: prodMeta?.preco_venda ?? precoUnitarioCustom ?? 0,
+          subtotal: (prodMeta?.preco_venda ?? precoUnitarioCustom ?? 0) * quantidade,
+        };
+
+        return this.wrapResult(
+          'adicionar_produto_os',
+          { item_adicionado: previewItem, totais: os.totais },
+          start,
+          202,
+          options?.idempotencyKey,
+          { queued: true, jobId: job.jobId },
+        );
       }
 
       const { updatedOrder } = await this.mcpClient.editServiceOrder(
@@ -676,6 +828,41 @@ export class ErpClient {
         );
       }
 
+      if (this.useAsyncHttpLive) {
+        const job = await this.httpClient.enqueueEditServiceOrder(
+          {
+            numero: numeroOs,
+            removerItens: [
+              {
+                ...(itemAlvo.seq ? { seq: itemAlvo.seq } : {}),
+                codigo: itemAlvo.codigo,
+                codigoAtual: itemAlvo.codigo,
+                valorUnitarioAtual: itemAlvo.preco_unitario,
+                quantidadeAtual: itemAlvo.quantidade,
+              },
+            ],
+          },
+          'remover_produto_os',
+        );
+        this.httpClient.trackJobInBackground({
+          jobId: job.jobId,
+          label: `remoção do produto ${itemAlvo.nome} da OS ${numeroOs}`,
+          onCompleted: (result) => {
+            const orders = extractOrdersFromJobResult(result);
+            if (orders.length > 0) this.mockStore.ingestRawOrders(orders);
+            return `Só para avisar: o produto ${itemAlvo.nome} foi removido da OS ${numeroOs} no Inovar Fiscal.`;
+          },
+        });
+        return this.wrapResult(
+          'remover_produto_os',
+          { item_removido: itemAlvo, totais: os.totais },
+          start,
+          202,
+          options?.idempotencyKey,
+          { queued: true, jobId: job.jobId },
+        );
+      }
+
       const { updatedOrder } = await this.mcpClient.editServiceOrder(
         {
           numero: numeroOs,
@@ -727,6 +914,51 @@ export class ErpClient {
       const servs = this.mockStore.buscarServicos();
       const servMeta = servs.find((s) => s.servico_id === servicoId || s.codigo === servicoId);
       const codigo = servMeta ? servMeta.codigo : servicoId.replace(/^SRV-/i, '').trim();
+
+      if (this.useAsyncHttpLive) {
+        const os = await this.ensureOrderInCache(numeroOs, options);
+        const job = await this.httpClient.enqueueEditServiceOrder(
+          {
+            numero: numeroOs,
+            adicionarItens: [
+              {
+                codigo,
+                quantidade,
+                ...(valorUnitarioCustom !== undefined && valorUnitarioCustom > 0
+                  ? { valorUnitario: valorUnitarioCustom }
+                  : {}),
+              },
+            ],
+          },
+          'adicionar_servico_os',
+        );
+        this.httpClient.trackJobInBackground({
+          jobId: job.jobId,
+          label: `inclusão do serviço ${codigo} na OS ${numeroOs}`,
+          onCompleted: (result) => {
+            const orders = extractOrdersFromJobResult(result);
+            if (orders.length > 0) this.mockStore.ingestRawOrders(orders);
+            return `Só para avisar: o serviço foi adicionado na OS ${numeroOs} no Inovar Fiscal.`;
+          },
+        });
+        const previewItem: ItemServicoOS = {
+          item_id: `ITEM-S-${numeroOs}-${Date.now()}`,
+          servico_id: servMeta?.servico_id ?? `SRV-${codigo}`,
+          codigo,
+          descricao: servMeta?.descricao ?? `Serviço ${codigo}`,
+          quantidade,
+          valor_unitario: valorUnitarioCustom ?? servMeta?.valor_padrao ?? 0,
+          subtotal: (valorUnitarioCustom ?? servMeta?.valor_padrao ?? 0) * quantidade,
+        };
+        return this.wrapResult(
+          'adicionar_servico_os',
+          { item_adicionado: previewItem, totais: os.totais },
+          start,
+          202,
+          options?.idempotencyKey,
+          { queued: true, jobId: job.jobId },
+        );
+      }
 
       const { updatedOrder } = await this.mcpClient.editServiceOrder(
         {
@@ -797,6 +1029,41 @@ export class ErpClient {
         throw new ErpNotFoundError(
           'remover_servico_os',
           `Item de serviço '${itemId}' não encontrado na OS ${numeroOs}.`,
+        );
+      }
+
+      if (this.useAsyncHttpLive) {
+        const job = await this.httpClient.enqueueEditServiceOrder(
+          {
+            numero: numeroOs,
+            removerItens: [
+              {
+                ...(itemAlvo.seq ? { seq: itemAlvo.seq } : {}),
+                codigo: itemAlvo.codigo,
+                codigoAtual: itemAlvo.codigo,
+                valorUnitarioAtual: itemAlvo.valor_unitario,
+                quantidadeAtual: itemAlvo.quantidade,
+              },
+            ],
+          },
+          'remover_servico_os',
+        );
+        this.httpClient.trackJobInBackground({
+          jobId: job.jobId,
+          label: `remoção do serviço ${itemAlvo.descricao} da OS ${numeroOs}`,
+          onCompleted: (result) => {
+            const orders = extractOrdersFromJobResult(result);
+            if (orders.length > 0) this.mockStore.ingestRawOrders(orders);
+            return `Só para avisar: o serviço ${itemAlvo.descricao} foi removido da OS ${numeroOs} no Inovar Fiscal.`;
+          },
+        });
+        return this.wrapResult(
+          'remover_servico_os',
+          { item_removido: itemAlvo, totais: os.totais },
+          start,
+          202,
+          options?.idempotencyKey,
+          { queued: true, jobId: job.jobId },
         );
       }
 
@@ -893,6 +1160,49 @@ export class ErpClient {
       const target = prod ?? serv!;
       const tipo: 'produto' | 'servico' = prod ? 'produto' : 'servico';
 
+      if (this.useAsyncHttpLive) {
+        const job = await this.httpClient.enqueueEditServiceOrder(
+          {
+            numero: numeroOs,
+            alterarItens: [
+              {
+                ...(target.seq ? { seq: target.seq } : {}),
+                codigo: target.codigo,
+                codigoAtual: target.codigo,
+                valorUnitarioAtual: prod ? prod.preco_unitario : serv!.valor_unitario,
+                quantidadeAtual: target.quantidade,
+                ...(params.novaQuantidade !== undefined ? { quantidade: params.novaQuantidade } : {}),
+                ...(tipo === 'servico' && params.novoValorUnitario !== undefined
+                  ? { valorUnitario: params.novoValorUnitario }
+                  : {}),
+              },
+            ],
+          },
+          'editar_item_os',
+        );
+        this.httpClient.trackJobInBackground({
+          jobId: job.jobId,
+          label: `edição de item na OS ${numeroOs}`,
+          onCompleted: (result) => {
+            const orders = extractOrdersFromJobResult(result);
+            if (orders.length > 0) this.mockStore.ingestRawOrders(orders);
+            return `Só para avisar: a alteração do item na OS ${numeroOs} foi concluída no Inovar Fiscal.`;
+          },
+        });
+        return this.wrapResult(
+          'editar_item_os',
+          {
+            item_atualizado: target,
+            tipo,
+            totais: os.totais,
+          },
+          start,
+          202,
+          options?.idempotencyKey,
+          { queued: true, jobId: job.jobId },
+        );
+      }
+
       const { updatedOrder } = await this.mcpClient.editServiceOrder(
         {
           numero: numeroOs,
@@ -935,6 +1245,221 @@ export class ErpClient {
       pathParams: { numero_os: numeroOs, item_id: itemIdOuNomeOuCodigo },
       body: params,
       options,
+    });
+  }
+
+  // ==========================================================================
+  // NOVAS OPERAÇÕES INOVAR FISCAL (CLIENTES, METADADOS, CRIAÇÃO OS, PEDIDOS, NF-e)
+  // ==========================================================================
+
+  public async buscarCliente(
+    params: { q?: string; codigo?: string; limit?: number },
+    options?: RequestExecutionOptions,
+  ): Promise<ErpOperationResult<InovarFiscalSearchClientsResponse>> {
+    const start = Date.now();
+    if (this.mode === 'mock') {
+      return this.wrapResult(
+        'buscar_cliente',
+        { total: 0, totalInCache: 0, clients: [] },
+        start,
+      );
+    }
+    if (params.codigo) {
+      const client = await this.httpClient.getClient(params.codigo, { signal: options?.signal });
+      return this.wrapResult(
+        'buscar_cliente',
+        { total: 1, totalInCache: 1, clients: [client] },
+        start,
+      );
+    }
+    const res = await this.httpClient.searchClients(
+      { q: params.q, limit: params.limit ?? 8 },
+      { signal: options?.signal },
+    );
+    return this.wrapResult('buscar_cliente', res, start);
+  }
+
+  public async consultarMetadadosErp(
+    refresh = false,
+    options?: RequestExecutionOptions,
+  ): Promise<
+    ErpOperationResult<{
+      metadata: InovarFiscalMetadataResponse;
+      statuses: InovarFiscalStatusesResponse;
+    }>
+  > {
+    const start = Date.now();
+    if (this.mode === 'mock') {
+      return this.wrapResult(
+        'consultar_metadados_erp',
+        {
+          metadata: {
+            formasPagamento: [{ id: '19', nome: 'EM ABERTO' }],
+            contas: [],
+            colaboradores: [],
+          },
+          statuses: { ordemServico: [], pedidoVenda: [] },
+        },
+        start,
+      );
+    }
+    const [metadata, statuses] = await Promise.all([
+      this.httpClient.getMetadata(refresh, { signal: options?.signal }),
+      this.httpClient.getStatuses(refresh, { signal: options?.signal }),
+    ]);
+    return this.wrapResult('consultar_metadados_erp', { metadata, statuses }, start);
+  }
+
+  public async criarOS(
+    input: CreateServiceOrderInput,
+    options?: RequestExecutionOptions,
+  ): Promise<ErpOperationResult<{ jobId: string; status: string }>> {
+    const start = Date.now();
+    if (this.mode === 'mock') {
+      throw new ErpValidationError('criar_os', 'Criação de OS disponível apenas no modo live com InovarFiscal.');
+    }
+    const job = await this.httpClient.enqueueCreateServiceOrder(input);
+    this.httpClient.trackJobInBackground({
+      jobId: job.jobId,
+      label: 'abertura de nova OS',
+      onCompleted: (result) => {
+        const orders = extractOrdersFromJobResult(result);
+        if (orders.length > 0) {
+          this.mockStore.ingestRawOrders(orders);
+          const num = orders[0]?.numero;
+          return num
+            ? `Só para avisar: a nova OS ${num} foi aberta no Inovar Fiscal com sucesso.`
+            : 'Só para avisar: a nova Ordem de Serviço foi aberta no Inovar Fiscal com sucesso.';
+        }
+        return 'Só para avisar: a nova Ordem de Serviço foi aberta no Inovar Fiscal com sucesso.';
+      },
+    });
+    return this.wrapResult('criar_os', { jobId: job.jobId, status: job.status }, start, 202, options?.idempotencyKey, {
+      queued: true,
+      jobId: job.jobId,
+    });
+  }
+
+  public async consultarPedidoVenda(
+    numero: string,
+    options?: RequestExecutionOptions,
+  ): Promise<ErpOperationResult<{ jobId: string; status: string }>> {
+    const start = Date.now();
+    const job = await this.httpClient.enqueueGetSalesOrder(numero, { signal: options?.signal });
+    this.httpClient.trackJobInBackground({
+      jobId: job.jobId,
+      label: `consulta do pedido de venda ${numero}`,
+      onCompleted: (result) => {
+        const list = extractOrdersFromJobResult(result);
+        const pedido = list[0];
+        if (!pedido) {
+          return `Concluí a busca, mas o pedido de venda ${numero} não foi encontrado no Inovar Fiscal.`;
+        }
+        return `Só para avisar: encontrei o pedido de venda ${pedido.numero} do cliente ${pedido.cliente || 'não informado'}, situação ${pedido.situacao || 'em aberto'}, total ${(pedido as any).total || (pedido as any).totalOS || 0} reais.`;
+      },
+    });
+    return this.wrapResult('consultar_pedido_venda', { jobId: job.jobId, status: job.status }, start, 202, undefined, {
+      queued: true,
+      jobId: job.jobId,
+    });
+  }
+
+  public async listarPedidosVenda(
+    params: { numero?: string; clienteId?: string | number; start?: string; end?: string },
+    options?: RequestExecutionOptions,
+  ): Promise<ErpOperationResult<{ jobId: string; status: string }>> {
+    const start = Date.now();
+    const job = await this.httpClient.enqueueListSalesOrders(params, { signal: options?.signal });
+    this.httpClient.trackJobInBackground({
+      jobId: job.jobId,
+      label: 'listagem de pedidos de venda',
+      onCompleted: (result) => {
+        const list = extractOrdersFromJobResult(result);
+        return `Só para avisar: a busca de pedidos de venda terminou e encontrou ${list.length} pedidos no período.`;
+      },
+    });
+    return this.wrapResult('listar_pedidos_venda', { jobId: job.jobId, status: job.status }, start, 202, undefined, {
+      queued: true,
+      jobId: job.jobId,
+    });
+  }
+
+  public async criarPedidoVenda(
+    input: CreateSalesOrderInput,
+    options?: RequestExecutionOptions,
+  ): Promise<ErpOperationResult<{ jobId: string; status: string }>> {
+    const start = Date.now();
+    const job = await this.httpClient.enqueueCreateSalesOrder(input);
+    this.httpClient.trackJobInBackground({
+      jobId: job.jobId,
+      label: 'criação de pedido de venda',
+      onCompleted: (result) => {
+        const list = extractOrdersFromJobResult(result);
+        const num = list[0]?.numero;
+        return num
+          ? `Só para avisar: o pedido de venda ${num} foi criado no Inovar Fiscal com sucesso.`
+          : 'Só para avisar: o novo pedido de venda foi criado no Inovar Fiscal com sucesso.';
+      },
+    });
+    return this.wrapResult('criar_pedido_venda', { jobId: job.jobId, status: job.status }, start, 202, options?.idempotencyKey, {
+      queued: true,
+      jobId: job.jobId,
+    });
+  }
+
+  public async editarPedidoVenda(
+    input: EditSalesOrderInput,
+    options?: RequestExecutionOptions,
+  ): Promise<ErpOperationResult<{ jobId: string; status: string }>> {
+    const start = Date.now();
+    const job = await this.httpClient.enqueueEditSalesOrder(input);
+    this.httpClient.trackJobInBackground({
+      jobId: job.jobId,
+      label: `edição do pedido de venda ${input.numero}`,
+      onCompleted: () => `Só para avisar: o pedido de venda ${input.numero} foi atualizado no Inovar Fiscal.`,
+    });
+    return this.wrapResult('editar_pedido_venda', { jobId: job.jobId, status: job.status }, start, 202, options?.idempotencyKey, {
+      queued: true,
+      jobId: job.jobId,
+    });
+  }
+
+  public async alterarStatusPedidoVenda(
+    numero: string,
+    statusId: string,
+    options?: RequestExecutionOptions,
+  ): Promise<ErpOperationResult<{ jobId: string; status: string }>> {
+    const start = Date.now();
+    const job = await this.httpClient.enqueueUpdateSalesOrderStatus(numero, statusId);
+    this.httpClient.trackJobInBackground({
+      jobId: job.jobId,
+      label: `alteração de status do pedido ${numero}`,
+      onCompleted: () => `Só para avisar: o status do pedido de venda ${numero} foi alterado para ${statusId}.`,
+    });
+    return this.wrapResult('alterar_status_pedido_venda', { jobId: job.jobId, status: job.status }, start, 202, options?.idempotencyKey, {
+      queued: true,
+      jobId: job.jobId,
+    });
+  }
+
+  public async listarNfe(
+    startDate: string,
+    endDate: string,
+    options?: RequestExecutionOptions,
+  ): Promise<ErpOperationResult<{ jobId: string; status: string }>> {
+    const start = Date.now();
+    const job = await this.httpClient.enqueueListNfe(startDate, endDate, { signal: options?.signal });
+    this.httpClient.trackJobInBackground({
+      jobId: job.jobId,
+      label: 'consulta de notas fiscais (NF-e)',
+      onCompleted: (result) => {
+        const arr = Array.isArray(result) ? result : Array.isArray((result as any)?.result) ? (result as any).result : [];
+        return `Só para avisar: a consulta de notas fiscais entre ${startDate} e ${endDate} terminou com ${arr.length} notas encontradas.`;
+      },
+    });
+    return this.wrapResult('listar_nfe', { jobId: job.jobId, status: job.status }, start, 202, undefined, {
+      queued: true,
+      jobId: job.jobId,
     });
   }
 }

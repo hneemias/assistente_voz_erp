@@ -177,9 +177,13 @@ export async function executeConsultarOs(
         osNumber: targetOs,
         erpMode: userData.erpClient.mode,
       });
+      const speechNotFound =
+        userData.erpClient.mode === 'live' && err.message.includes('segundo plano')
+          ? err.message
+          : `Não encontrei a OS ${targetOs} no histórico carregado. Deseja que eu faça uma busca e sincronize direto com o sistema Inovar Fiscal?`;
       return {
         status: 'NOT_FOUND',
-        messageForSpeech: `Não encontrei a OS ${targetOs} no histórico carregado. Deseja que eu faça uma busca e sincronize direto com o sistema Inovar Fiscal?`,
+        messageForSpeech: speechNotFound,
         data: { numero_os: targetOs },
         erpMode: userData.erpClient.mode,
         activeOsNumber: userData.activeOsNumber,
@@ -1244,6 +1248,197 @@ export async function executeSincronizarErp(
 }
 
 // ============================================================================
+// 12. buscar_cliente(q, codigo)
+// ============================================================================
+export const buscarClienteSchema = z.object({
+  q: z
+    .string()
+    .nullable()
+    .optional()
+    .describe('Nome, nome fantasia, CPF/CNPJ, telefone ou e-mail do cliente.'),
+  codigo: z
+    .string()
+    .nullable()
+    .optional()
+    .describe('Código exato do cliente (clienteId) caso já conhecido.'),
+});
+
+export async function executeBuscarCliente(
+  args: z.infer<typeof buscarClienteSchema>,
+  userData: SessionUserData,
+  abortSignal?: AbortSignal,
+): Promise<ToolResponse> {
+  const startTime = Date.now();
+  try {
+    const res = await userData.erpClient.buscarCliente(
+      { q: args.q ?? undefined, codigo: args.codigo ?? undefined, limit: 6 },
+      { signal: abortSignal },
+    );
+    const durationMs = Math.max(1, Date.now() - startTime);
+    metrics.recordToolCall({ toolName: 'buscar_cliente', durationMs, outcome: 'SUCCESS' });
+
+    const clients = res.data.clients || [];
+    if (clients.length === 0) {
+      return {
+        status: 'NOT_FOUND',
+        messageForSpeech: `Nenhum cliente encontrado para "${args.q || args.codigo || ''}".`,
+        data: res.data,
+        erpMode: userData.erpClient.mode,
+        activeOsNumber: userData.activeOsNumber,
+      };
+    }
+
+    const speech =
+      clients.length === 1
+        ? `Cliente encontrado: código ${clients[0]!.codigo}, ${clients[0]!.nome}${clients[0]!.telefone ? `, telefone ${clients[0]!.telefone}` : ''}.`
+        : `Encontrei ${clients.length} clientes: ` +
+          clients.slice(0, 4).map((c) => `código ${c.codigo} - ${c.nome}`).join('; ') +
+          '.';
+
+    return {
+      status: 'SUCCESS',
+      messageForSpeech: speech,
+      data: res.data,
+      erpMode: userData.erpClient.mode,
+      activeOsNumber: userData.activeOsNumber,
+    };
+  } catch (err) {
+    return handleQueryError(err, 'buscar_cliente', 'buscar_cliente', userData, startTime);
+  }
+}
+
+// ============================================================================
+// 13. consultar_metadados_erp(refresh)
+// ============================================================================
+export const consultarMetadadosErpSchema = z.object({
+  refresh: z.boolean().nullable().optional().describe('Se true, força atualização do cache no ERP.'),
+});
+
+export async function executeConsultarMetadadosErp(
+  args: z.infer<typeof consultarMetadadosErpSchema>,
+  userData: SessionUserData,
+  abortSignal?: AbortSignal,
+): Promise<ToolResponse> {
+  const startTime = Date.now();
+  try {
+    const res = await userData.erpClient.consultarMetadadosErp(Boolean(args.refresh), {
+      signal: abortSignal,
+    });
+    const durationMs = Math.max(1, Date.now() - startTime);
+    metrics.recordToolCall({ toolName: 'consultar_metadados_erp', durationMs, outcome: 'SUCCESS' });
+
+    const { metadata, statuses } = res.data;
+    const formas = metadata.formasPagamento?.slice(0, 5).map((f) => `${f.id} (${f.nome})`).join(', ') || '19 (EM ABERTO)';
+    const colabs = metadata.colaboradores?.slice(0, 5).map((c) => `${c.id} (${c.nome})`).join(', ') || '';
+    return {
+      status: 'SUCCESS',
+      messageForSpeech: `Metadados carregados. Formas de pagamento incluem ${formas}. Colaboradores incluem ${colabs || 'não listados'}.`,
+      data: { metadata, statuses },
+      erpMode: userData.erpClient.mode,
+      activeOsNumber: userData.activeOsNumber,
+    };
+  } catch (err) {
+    return handleQueryError(err, 'consultar_metadados_erp', 'consultar_metadados_erp', userData, startTime);
+  }
+}
+
+// ============================================================================
+// 14. consultar_pedido_venda & listar_pedidos_venda
+// ============================================================================
+export const consultarPedidoVendaSchema = z.object({
+  numero: z.string().min(1).describe('Número do Pedido de Venda (ex: "14172").'),
+});
+
+export async function executeConsultarPedidoVenda(
+  args: z.infer<typeof consultarPedidoVendaSchema>,
+  userData: SessionUserData,
+  abortSignal?: AbortSignal,
+): Promise<ToolResponse> {
+  const startTime = Date.now();
+  try {
+    const res = await userData.erpClient.consultarPedidoVenda(args.numero, { signal: abortSignal });
+    const durationMs = Math.max(1, Date.now() - startTime);
+    metrics.recordToolCall({ toolName: 'consultar_pedido_venda', durationMs, outcome: 'SUCCESS' });
+    return {
+      status: 'SUCCESS',
+      messageForSpeech: `Iniciei a consulta do pedido de venda ${args.numero} no Inovar Fiscal em segundo plano. Assim que carregar eu te aviso.`,
+      data: res.data,
+      erpMode: userData.erpClient.mode,
+      activeOsNumber: userData.activeOsNumber,
+    };
+  } catch (err) {
+    return handleQueryError(err, 'consultar_pedido_venda', 'consultar_pedido_venda', userData, startTime);
+  }
+}
+
+export const listarPedidosVendaSchema = z.object({
+  numero: z.string().nullable().optional().describe('Número opcional do pedido.'),
+  clienteId: z.string().nullable().optional().describe('ID numérico do cliente (obtido via buscar_cliente).'),
+  start: z.string().nullable().optional().describe('Data inicial DD/MM/AAAA.'),
+  end: z.string().nullable().optional().describe('Data final DD/MM/AAAA.'),
+});
+
+export async function executeListarPedidosVenda(
+  args: z.infer<typeof listarPedidosVendaSchema>,
+  userData: SessionUserData,
+  abortSignal?: AbortSignal,
+): Promise<ToolResponse> {
+  const startTime = Date.now();
+  try {
+    const res = await userData.erpClient.listarPedidosVenda(
+      {
+        numero: args.numero ?? undefined,
+        clienteId: args.clienteId ?? undefined,
+        start: args.start ?? undefined,
+        end: args.end ?? undefined,
+      },
+      { signal: abortSignal },
+    );
+    const durationMs = Math.max(1, Date.now() - startTime);
+    metrics.recordToolCall({ toolName: 'listar_pedidos_venda', durationMs, outcome: 'SUCCESS' });
+    return {
+      status: 'SUCCESS',
+      messageForSpeech: 'Iniciei a busca dos pedidos de venda no Inovar Fiscal em segundo plano. Te aviso assim que concluir.',
+      data: res.data,
+      erpMode: userData.erpClient.mode,
+      activeOsNumber: userData.activeOsNumber,
+    };
+  } catch (err) {
+    return handleQueryError(err, 'listar_pedidos_venda', 'listar_pedidos_venda', userData, startTime);
+  }
+}
+
+// ============================================================================
+// 15. listar_nfe(start, end)
+// ============================================================================
+export const listarNfeSchema = z.object({
+  start: z.string().min(8).describe('Data inicial no formato DD/MM/AAAA.'),
+  end: z.string().min(8).describe('Data final no formato DD/MM/AAAA.'),
+});
+
+export async function executeListarNfe(
+  args: z.infer<typeof listarNfeSchema>,
+  userData: SessionUserData,
+  abortSignal?: AbortSignal,
+): Promise<ToolResponse> {
+  const startTime = Date.now();
+  try {
+    const res = await userData.erpClient.listarNfe(args.start, args.end, { signal: abortSignal });
+    const durationMs = Math.max(1, Date.now() - startTime);
+    metrics.recordToolCall({ toolName: 'listar_nfe', durationMs, outcome: 'SUCCESS' });
+    return {
+      status: 'SUCCESS',
+      messageForSpeech: `Iniciei a consulta das notas fiscais entre ${args.start} e ${args.end} em segundo plano. Assim que terminar eu te aviso.`,
+      data: res.data,
+      erpMode: userData.erpClient.mode,
+      activeOsNumber: userData.activeOsNumber,
+    };
+  } catch (err) {
+    return handleQueryError(err, 'listar_nfe', 'listar_nfe', userData, startTime);
+  }
+}
+
+// ============================================================================
 // BUILD LIVEKIT FUNCTION TOOLS FOR AGENT
 // ============================================================================
 export function createQueryTools() {
@@ -1359,6 +1554,46 @@ export function createQueryTools() {
       parameters: listarItensOsSchema,
       execute: async (args, { ctx, abortSignal }: llm.ToolOptions<SessionUserData>) =>
         executeListarItensOs(args, ctx.userData, abortSignal),
+    }),
+    llm.tool({
+      name: 'buscar_cliente',
+      description:
+        'Busca clientes na base local do InovarFiscal (instantâneo) por nome, CPF/CNPJ, telefone ou código. USE SEMPRE para descobrir o clienteId antes de criar uma OS ou Pedido de Venda.',
+      parameters: buscarClienteSchema,
+      execute: async (args, { ctx, abortSignal }: llm.ToolOptions<SessionUserData>) =>
+        executeBuscarCliente(args, ctx.userData, abortSignal),
+    }),
+    llm.tool({
+      name: 'consultar_metadados_erp',
+      description:
+        'Consulta formas de pagamento (ex: 19 = EM ABERTO), contas, colaboradores e status válidos do ERP antes de criar cobranças, atribuir técnico ou alterar status.',
+      parameters: consultarMetadadosErpSchema,
+      execute: async (args, { ctx, abortSignal }: llm.ToolOptions<SessionUserData>) =>
+        executeConsultarMetadadosErp(args, ctx.userData, abortSignal),
+    }),
+    llm.tool({
+      name: 'consultar_pedido_venda',
+      description:
+        'Dispara consulta assíncrona de um Pedido de Venda pelo número no InovarFiscal.',
+      parameters: consultarPedidoVendaSchema,
+      execute: async (args, { ctx, abortSignal }: llm.ToolOptions<SessionUserData>) =>
+        executeConsultarPedidoVenda(args, ctx.userData, abortSignal),
+    }),
+    llm.tool({
+      name: 'listar_pedidos_venda',
+      description:
+        'Dispara listagem assíncrona de Pedidos de Venda no InovarFiscal combinando clienteId, numero e/ou período (start e end em DD/MM/AAAA).',
+      parameters: listarPedidosVendaSchema,
+      execute: async (args, { ctx, abortSignal }: llm.ToolOptions<SessionUserData>) =>
+        executeListarPedidosVenda(args, ctx.userData, abortSignal),
+    }),
+    llm.tool({
+      name: 'listar_nfe',
+      description:
+        'Dispara consulta assíncrona de Notas Fiscais Eletrônicas (NF-e) no InovarFiscal em um período (start e end em DD/MM/AAAA).',
+      parameters: listarNfeSchema,
+      execute: async (args, { ctx, abortSignal }: llm.ToolOptions<SessionUserData>) =>
+        executeListarNfe(args, ctx.userData, abortSignal),
     }),
   ];
 }

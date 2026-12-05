@@ -39,6 +39,7 @@ export interface MutationToolResponse<T = unknown> {
   status:
     | 'CONFIRMATION_REQUIRED'
     | 'COMMITTED'
+    | 'QUEUED'
     | 'AMBIGUOUS'
     | 'NOT_FOUND'
     | 'INSUFFICIENT_STOCK'
@@ -276,9 +277,12 @@ export async function executeAlterarStatusOs(
       resultSummary: speech,
     });
 
+    const isQueued = Boolean(res.metadata?.queued);
     return {
-      status: 'COMMITTED',
-      messageForSpeech: speech,
+      status: isQueued ? 'QUEUED' : 'COMMITTED',
+      messageForSpeech: isQueued
+        ? `Enviei a solicitação na OS ${targetOs} para o Inovar Fiscal em segundo plano. Assim que concluir eu te aviso aqui.`
+        : speech,
       data: res.data,
       erpMode: userData.erpClient.mode,
       activeOsNumber: userData.activeOsNumber,
@@ -547,9 +551,12 @@ export async function executeAdicionarProdutoOs(
       resultSummary: speech,
     });
 
+    const isQueued = Boolean(res.metadata?.queued);
     return {
-      status: 'COMMITTED',
-      messageForSpeech: speech,
+      status: isQueued ? 'QUEUED' : 'COMMITTED',
+      messageForSpeech: isQueued
+        ? `Enviei a solicitação na OS ${targetOs} para o Inovar Fiscal em segundo plano. Assim que concluir eu te aviso aqui.`
+        : speech,
       data: res.data,
       erpMode: userData.erpClient.mode,
       activeOsNumber: userData.activeOsNumber,
@@ -744,9 +751,12 @@ export async function executeRemoverProdutoOs(
       resultSummary: speech,
     });
 
+    const isQueued = Boolean(res.metadata?.queued);
     return {
-      status: 'COMMITTED',
-      messageForSpeech: speech,
+      status: isQueued ? 'QUEUED' : 'COMMITTED',
+      messageForSpeech: isQueued
+        ? `Enviei a solicitação na OS ${targetOs} para o Inovar Fiscal em segundo plano. Assim que concluir eu te aviso aqui.`
+        : speech,
       data: res.data,
       erpMode: userData.erpClient.mode,
       activeOsNumber: userData.activeOsNumber,
@@ -954,9 +964,12 @@ export async function executeAdicionarServicoOs(
       resultSummary: speech,
     });
 
+    const isQueued = Boolean(res.metadata?.queued);
     return {
-      status: 'COMMITTED',
-      messageForSpeech: speech,
+      status: isQueued ? 'QUEUED' : 'COMMITTED',
+      messageForSpeech: isQueued
+        ? `Enviei a solicitação na OS ${targetOs} para o Inovar Fiscal em segundo plano. Assim que concluir eu te aviso aqui.`
+        : speech,
       data: res.data,
       erpMode: userData.erpClient.mode,
       activeOsNumber: userData.activeOsNumber,
@@ -1149,9 +1162,12 @@ export async function executeRemoverServicoOs(
       resultSummary: speech,
     });
 
+    const isQueued = Boolean(res.metadata?.queued);
     return {
-      status: 'COMMITTED',
-      messageForSpeech: speech,
+      status: isQueued ? 'QUEUED' : 'COMMITTED',
+      messageForSpeech: isQueued
+        ? `Enviei a solicitação na OS ${targetOs} para o Inovar Fiscal em segundo plano. Assim que concluir eu te aviso aqui.`
+        : speech,
       data: res.data,
       erpMode: userData.erpClient.mode,
       activeOsNumber: userData.activeOsNumber,
@@ -1324,9 +1340,12 @@ export async function executeEditarItemOs(
       resultSummary: speech,
     });
 
+    const isQueued = Boolean(res.metadata?.queued);
     return {
-      status: 'COMMITTED',
-      messageForSpeech: speech,
+      status: isQueued ? 'QUEUED' : 'COMMITTED',
+      messageForSpeech: isQueued
+        ? `Enviei a solicitação na OS ${targetOs} para o Inovar Fiscal em segundo plano. Assim que concluir eu te aviso aqui.`
+        : speech,
       data: res.data,
       erpMode: userData.erpClient.mode,
       activeOsNumber: userData.activeOsNumber,
@@ -1384,6 +1403,235 @@ export async function executeCancelarOperacaoPendente(
     erpMode: userData.erpClient.mode,
     activeOsNumber: userData.activeOsNumber,
   };
+}
+
+// ============================================================================
+// 17. criar_os(clienteId, itens, ...)
+// ============================================================================
+export const criarOsSchema = z.object({
+  clienteId: z.string().min(1).describe('ID numérico (código) do cliente obtido via buscar_cliente.'),
+  itens: z
+    .array(
+      z.object({
+        codigo: z.string().min(1).describe('Código do produto ou serviço no ERP.'),
+        quantidade: z.number().positive().default(1),
+        valorUnitario: z.number().positive().nullable().optional().describe('Permitido apenas para serviços.'),
+      }),
+    )
+    .min(1)
+    .describe('Lista de itens (produtos ou serviços) da nova OS.'),
+  equipamento: z.string().nullable().optional().describe('Tipo de equipamento (ex: Notebook, Impressora).'),
+  modelo: z.string().nullable().optional().describe('Modelo do equipamento.'),
+  marca: z.string().nullable().optional().describe('Marca do equipamento.'),
+  observacao: z.string().nullable().optional().describe('Defeito relatado ou observação inicial.'),
+  colaboradorId: z.string().nullable().optional().describe('ID do técnico colaborador (via consultar_metadados_erp).'),
+  confirmado_pelo_usuario: z.boolean().default(false),
+});
+
+export async function executeCriarOs(
+  args: z.infer<typeof criarOsSchema>,
+  execCtx: MutationExecutionContext,
+): Promise<MutationToolResponse> {
+  const startTime = Date.now();
+  const { userData } = execCtx;
+  const currentTurn = getCurrentUserTurnIndex(userData, execCtx.sessionHistoryItems);
+  const gate = verifyConfirmationGate({
+    userData,
+    operation: 'criar_os' as any,
+    osNumber: `NEW-${args.clienteId}`,
+    confirmedByUserFlag: Boolean(args.confirmado_pelo_usuario),
+    currentTurnIndex: currentTurn,
+  });
+
+  if (!gate.allowed) {
+    const itensDesc = args.itens.map((i) => `${i.quantidade}x código ${i.codigo}`).join(', ');
+    const summary = `Confirma a abertura de uma nova OS para o cliente código ${args.clienteId}${args.equipamento ? ` (${args.equipamento})` : ''} com os itens: ${itensDesc}?`;
+    const pending =
+      gate.reason === 'SAME_TURN_APPROVAL_FORBIDDEN' && gate.pendingMutation
+        ? gate.pendingMutation
+        : stagePendingMutation({
+            userData,
+            operation: 'criar_os' as any,
+            osNumber: `NEW-${args.clienteId}`,
+            payload: { ...args } as any,
+            summaryForSpeech: summary,
+            currentTurnIndex: currentTurn,
+          });
+    return {
+      status: 'CONFIRMATION_REQUIRED',
+      messageForSpeech: `CONFIRMAÇÃO OBRIGATÓRIA: Pergunte ao operador: "${pending.summaryForSpeech}" e aguarde a resposta dele.`,
+      data: { pendingMutationId: pending.mutationId },
+      erpMode: userData.erpClient.mode,
+      activeOsNumber: userData.activeOsNumber,
+    };
+  }
+
+  execCtx.disallowInterruptions?.();
+  try {
+    const res = await userData.erpClient.criarOS(
+      {
+        clienteId: args.clienteId,
+        itens: args.itens.map((i) => ({
+          codigo: i.codigo,
+          quantidade: i.quantidade,
+          ...(i.valorUnitario ? { valorUnitario: i.valorUnitario } : {}),
+        })),
+        ...(args.equipamento ? { equipamento: args.equipamento } : {}),
+        ...(args.modelo ? { modelo: args.modelo } : {}),
+        ...(args.marca ? { marca: args.marca } : {}),
+        ...(args.observacao ? { observacao: args.observacao } : {}),
+        ...(args.colaboradorId ? { colaboradorId: args.colaboradorId } : {}),
+      },
+      { idempotencyKey: gate.pendingMutation?.idempotencyKey },
+    );
+    userData.pendingMutation = null;
+    metrics.recordConfirmationApproved();
+    return {
+      status: 'QUEUED',
+      messageForSpeech: 'Enviei a abertura da nova Ordem de Serviço para o Inovar Fiscal em segundo plano. Assim que ela for criada eu te aviso o número.',
+      data: res.data,
+      erpMode: userData.erpClient.mode,
+      activeOsNumber: userData.activeOsNumber,
+    };
+  } catch (err) {
+    return handleMutationError(err, 'criar_os', 'criar_os', userData, startTime, `NEW-${args.clienteId}`);
+  }
+}
+
+// ============================================================================
+// 18. criar_pedido_venda & alterar_status_pedido_venda
+// ============================================================================
+export const criarPedidoVendaSchema = z.object({
+  clienteId: z.string().min(1).describe('ID numérico do cliente obtido via buscar_cliente.'),
+  itens: z
+    .array(
+      z.object({
+        codigo: z.string().min(1).describe('Código do PRODUTO no ERP (Pedido de Venda aceita apenas produtos).'),
+        quantidade: z.number().positive().default(1),
+      }),
+    )
+    .min(1),
+  observacao: z.string().nullable().optional(),
+  confirmado_pelo_usuario: z.boolean().default(false),
+});
+
+export async function executeCriarPedidoVenda(
+  args: z.infer<typeof criarPedidoVendaSchema>,
+  execCtx: MutationExecutionContext,
+): Promise<MutationToolResponse> {
+  const startTime = Date.now();
+  const { userData } = execCtx;
+  const currentTurn = getCurrentUserTurnIndex(userData, execCtx.sessionHistoryItems);
+  const gate = verifyConfirmationGate({
+    userData,
+    operation: 'criar_pedido_venda' as any,
+    osNumber: `PV-${args.clienteId}`,
+    confirmedByUserFlag: Boolean(args.confirmado_pelo_usuario),
+    currentTurnIndex: currentTurn,
+  });
+
+  if (!gate.allowed) {
+    const itensDesc = args.itens.map((i) => `${i.quantidade}x código ${i.codigo}`).join(', ');
+    const summary = `Confirma a criação do Pedido de Venda para o cliente código ${args.clienteId} com ${itensDesc}?`;
+    const pending =
+      gate.reason === 'SAME_TURN_APPROVAL_FORBIDDEN' && gate.pendingMutation
+        ? gate.pendingMutation
+        : stagePendingMutation({
+            userData,
+            operation: 'criar_pedido_venda' as any,
+            osNumber: `PV-${args.clienteId}`,
+            payload: { ...args } as any,
+            summaryForSpeech: summary,
+            currentTurnIndex: currentTurn,
+          });
+    return {
+      status: 'CONFIRMATION_REQUIRED',
+      messageForSpeech: `CONFIRMAÇÃO OBRIGATÓRIA: Pergunte ao operador: "${pending.summaryForSpeech}" e aguarde a resposta dele.`,
+      data: { pendingMutationId: pending.mutationId },
+      erpMode: userData.erpClient.mode,
+      activeOsNumber: userData.activeOsNumber,
+    };
+  }
+
+  execCtx.disallowInterruptions?.();
+  try {
+    const res = await userData.erpClient.criarPedidoVenda({
+      clienteId: args.clienteId,
+      itens: args.itens,
+      ...(args.observacao ? { observacao: args.observacao } : {}),
+    });
+    userData.pendingMutation = null;
+    metrics.recordConfirmationApproved();
+    return {
+      status: 'QUEUED',
+      messageForSpeech: 'Enviei a criação do Pedido de Venda para o Inovar Fiscal em segundo plano. Te aviso assim que concluir.',
+      data: res.data,
+      erpMode: userData.erpClient.mode,
+      activeOsNumber: userData.activeOsNumber,
+    };
+  } catch (err) {
+    return handleMutationError(err, 'criar_pedido_venda', 'criar_pedido_venda', userData, startTime, `PV-${args.clienteId}`);
+  }
+}
+
+export const alterarStatusPedidoVendaSchema = z.object({
+  numero: z.string().min(1).describe('Número do Pedido de Venda.'),
+  statusId: z.enum(['em_aberto', 'cancelado']).describe('Novo status válido ("em_aberto" ou "cancelado").'),
+  confirmado_pelo_usuario: z.boolean().default(false),
+});
+
+export async function executeAlterarStatusPedidoVenda(
+  args: z.infer<typeof alterarStatusPedidoVendaSchema>,
+  execCtx: MutationExecutionContext,
+): Promise<MutationToolResponse> {
+  const startTime = Date.now();
+  const { userData } = execCtx;
+  const currentTurn = getCurrentUserTurnIndex(userData, execCtx.sessionHistoryItems);
+  const gate = verifyConfirmationGate({
+    userData,
+    operation: 'alterar_status_pedido_venda' as any,
+    osNumber: args.numero,
+    confirmedByUserFlag: Boolean(args.confirmado_pelo_usuario),
+    currentTurnIndex: currentTurn,
+  });
+
+  if (!gate.allowed) {
+    const summary = `Confirma alterar o status do Pedido de Venda ${args.numero} para ${args.statusId === 'cancelado' ? 'cancelado' : 'em aberto'}?`;
+    const pending =
+      gate.reason === 'SAME_TURN_APPROVAL_FORBIDDEN' && gate.pendingMutation
+        ? gate.pendingMutation
+        : stagePendingMutation({
+            userData,
+            operation: 'alterar_status_pedido_venda' as any,
+            osNumber: args.numero,
+            payload: { ...args } as any,
+            summaryForSpeech: summary,
+            currentTurnIndex: currentTurn,
+          });
+    return {
+      status: 'CONFIRMATION_REQUIRED',
+      messageForSpeech: `CONFIRMAÇÃO OBRIGATÓRIA: Pergunte ao operador: "${pending.summaryForSpeech}" e aguarde a resposta dele.`,
+      data: { pendingMutationId: pending.mutationId },
+      erpMode: userData.erpClient.mode,
+      activeOsNumber: userData.activeOsNumber,
+    };
+  }
+
+  execCtx.disallowInterruptions?.();
+  try {
+    const res = await userData.erpClient.alterarStatusPedidoVenda(args.numero, args.statusId);
+    userData.pendingMutation = null;
+    metrics.recordConfirmationApproved();
+    return {
+      status: 'QUEUED',
+      messageForSpeech: `Enviei a alteração de status do Pedido de Venda ${args.numero} para o Inovar Fiscal em segundo plano. Te aviso assim que concluir.`,
+      data: res.data,
+      erpMode: userData.erpClient.mode,
+      activeOsNumber: userData.activeOsNumber,
+    };
+  } catch (err) {
+    return handleMutationError(err, 'alterar_status_pedido_venda', 'alterar_status_pedido_venda', userData, startTime, args.numero);
+  }
 }
 
 // ============================================================================
@@ -1485,6 +1733,42 @@ export function createMutationTools() {
       parameters: cancelarOperacaoPendenteSchema,
       execute: async (args, { ctx }: llm.ToolOptions<SessionUserData>) =>
         executeCancelarOperacaoPendente(args, ctx.userData),
+    }),
+    llm.tool({
+      name: 'criar_os',
+      description:
+        'Cria uma nova Ordem de Serviço (OS) em situação "Em aberto" no InovarFiscal. PRÉ-REQUISITO: obtenha o clienteId numérico via buscar_cliente antes. REGRA DE SEGURANÇA: passe confirmado_pelo_usuario=false primeiro para pedir confirmação.',
+      parameters: criarOsSchema,
+      execute: async (args, { ctx }: llm.ToolOptions<SessionUserData>) =>
+        executeCriarOs(args, {
+          userData: ctx.userData,
+          sessionHistoryItems: ctx.session?.history?.items as any,
+          disallowInterruptions: () => ctx.disallowInterruptions(),
+        }),
+    }),
+    llm.tool({
+      name: 'criar_pedido_venda',
+      description:
+        'Cria um novo Pedido de Venda (aceita apenas produtos, sem serviços e sem valorUnitario customizado) no InovarFiscal. Exige clienteId via buscar_cliente e confirmação prévia.',
+      parameters: criarPedidoVendaSchema,
+      execute: async (args, { ctx }: llm.ToolOptions<SessionUserData>) =>
+        executeCriarPedidoVenda(args, {
+          userData: ctx.userData,
+          sessionHistoryItems: ctx.session?.history?.items as any,
+          disallowInterruptions: () => ctx.disallowInterruptions(),
+        }),
+    }),
+    llm.tool({
+      name: 'alterar_status_pedido_venda',
+      description:
+        'Altera o status de um Pedido de Venda ("em_aberto" ou "cancelado"). Exige confirmação prévia.',
+      parameters: alterarStatusPedidoVendaSchema,
+      execute: async (args, { ctx }: llm.ToolOptions<SessionUserData>) =>
+        executeAlterarStatusPedidoVenda(args, {
+          userData: ctx.userData,
+          sessionHistoryItems: ctx.session?.history?.items as any,
+          disallowInterruptions: () => ctx.disallowInterruptions(),
+        }),
     }),
   ];
 }

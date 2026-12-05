@@ -1,5 +1,9 @@
 import { env } from '../config/env.ts';
 import { defaultMockStore } from '../integrations/erp/erp-mock-adapter.ts';
+import {
+  resolvePublicCallbackUrl,
+  type InovarFiscalCallbackPayload,
+} from '../integrations/erp/inovar-fiscal-http-client.ts';
 import { resolveInovarFiscalApiKey } from '../integrations/erp/inovar-fiscal-mcp-client.ts';
 import { logger } from '../utils/logger.ts';
 import { queueIdleAnnouncement } from './idle-notifier.ts';
@@ -26,6 +30,7 @@ export class InovarFiscalSyncService {
   private lastSyncError: string | null = null;
   private pollIntervalTimer: NodeJS.Timeout | null = null;
   private autoSyncTimer: NodeJS.Timeout | null = null;
+  private currentJobContext: { targetNumeroOs?: string; silent: boolean; startTime: number } | null = null;
 
   constructor(baseUrl?: string, apiKey?: string) {
     this.baseUrl = (baseUrl ?? env.INOVAR_FISCAL_API_URL).replace(/\/+$/, '');
@@ -137,16 +142,19 @@ export class InovarFiscalSyncService {
     const cleanNumero = options?.numeroOs ? String(options.numeroOs).trim().replace(/^#/, '') : undefined;
     let url: string;
 
+    const callbackUrl = resolvePublicCallbackUrl();
+    const cbParam = callbackUrl ? `callbackUrl=${encodeURIComponent(callbackUrl)}` : '';
+
     if (cleanNumero) {
-      url = `${this.baseUrl}/api/service-orders/${encodeURIComponent(cleanNumero)}`;
-      logger.info({ numeroOs: cleanNumero, baseUrl: this.baseUrl }, '[InovarFiscalSync] Disparando busca pontual da OS no ERP...');
+      url = `${this.baseUrl}/api/service-orders/${encodeURIComponent(cleanNumero)}${cbParam ? `?${cbParam}` : ''}`;
+      logger.info({ numeroOs: cleanNumero, baseUrl: this.baseUrl, hasCallback: Boolean(callbackUrl) }, '[InovarFiscalSync] Disparando busca pontual da OS no ERP...');
     } else {
       const today = new Date();
       const defaultStart = new Date(today.getTime() - (env.INOVAR_FISCAL_SYNC_DAYS || 7) * 24 * 60 * 60 * 1000);
       const start = options?.startDate ?? this.formatDateBrazilian(defaultStart);
       const end = options?.endDate ?? this.formatDateBrazilian(today);
-      url = `${this.baseUrl}/api/service-orders?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`;
-      logger.info({ start, end, baseUrl: this.baseUrl }, '[InovarFiscalSync] Disparando extração de OSs por período...');
+      url = `${this.baseUrl}/api/service-orders?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}${cbParam ? `&${cbParam}` : ''}`;
+      logger.info({ start, end, baseUrl: this.baseUrl, hasCallback: Boolean(callbackUrl) }, '[InovarFiscalSync] Disparando extração de OSs por período...');
     }
 
     try {
@@ -164,11 +172,17 @@ export class InovarFiscalSyncService {
       this.isSyncing = true;
       this.currentJobId = data.jobId;
       this.lastSyncError = null;
+      this.currentJobContext = {
+        targetNumeroOs: cleanNumero,
+        silent: Boolean(options?.silent),
+        startTime: Date.now(),
+      };
 
-      logger.info({ jobId: data.jobId, numeroOs: cleanNumero }, '[InovarFiscalSync] Job enfileirado com sucesso. Iniciando monitoramento em background...');
+      logger.info({ jobId: data.jobId, numeroOs: cleanNumero, mode: callbackUrl ? 'callback' : 'polling' }, '[InovarFiscalSync] Job enfileirado com sucesso.');
 
-      // Inicia polling assíncrono em background sem bloquear
-      this.startPolling(data.jobId, cleanNumero, Boolean(options?.silent));
+      if (!callbackUrl) {
+        this.startPolling(data.jobId, cleanNumero, Boolean(options?.silent));
+      }
 
       return {
         jobId: data.jobId,
@@ -184,6 +198,56 @@ export class InovarFiscalSyncService {
       logger.error({ err }, '[InovarFiscalSync] Erro ao disparar sincronização com ERP');
       throw err;
     }
+  }
+
+  public handleCallback(payload: InovarFiscalCallbackPayload): boolean {
+    if (!this.currentJobId || payload.jobId !== this.currentJobId) {
+      return false;
+    }
+    if (this.pollIntervalTimer) {
+      clearInterval(this.pollIntervalTimer);
+      this.pollIntervalTimer = null;
+    }
+
+    const ctx = this.currentJobContext ?? { silent: false, startTime: Date.now() };
+    this.isSyncing = false;
+    this.currentJobId = null;
+    this.currentJobContext = null;
+
+    if (payload.status === 'COMPLETED') {
+      this.lastSyncTimestamp = Date.now();
+      this.lastSyncError = null;
+      const orders = this.normalizeJobOrders(payload.result);
+      const count = defaultMockStore.ingestRawOrders(orders);
+      this.lastSyncCount = count;
+
+      logger.info(
+        { jobId: payload.jobId, targetNumeroOs: ctx.targetNumeroOs, totalOrdens: count, durationMs: Date.now() - ctx.startTime },
+        '[InovarFiscalSync] Callback recebido: sincronização concluída!',
+      );
+      if (!ctx.silent) {
+        if (ctx.targetNumeroOs) {
+          queueIdleAnnouncement(
+            count > 0
+              ? `Só para te avisar: a busca da OS ${ctx.targetNumeroOs} no Inovar Fiscal foi concluída! Já atualizei os dados dela aqui na bancada.`
+              : `Só para te avisar: a busca da OS ${ctx.targetNumeroOs} no Inovar Fiscal foi concluída, mas essa ordem não foi encontrada no sistema.`,
+          );
+        } else {
+          queueIdleAnnouncement(
+            `Só para te avisar: a atualização dos dados com o ERP foi concluída com sucesso. Agora temos ${count} ordens sincronizadas.`,
+          );
+        }
+      }
+    } else if (payload.status === 'FAILED') {
+      this.lastSyncError = payload.error || 'Job falhou no InovarFiscal';
+      logger.error({ jobId: payload.jobId, error: payload.error }, '[InovarFiscalSync] Callback recebido: job falhou');
+      if (!ctx.silent) {
+        queueIdleAnnouncement(
+          'Houve uma instabilidade temporária ao sincronizar com o Inovar Fiscal, mas continuamos operando com os dados locais normalmente.',
+        );
+      }
+    }
+    return true;
   }
 
   private normalizeJobOrders(result: unknown): any[] {

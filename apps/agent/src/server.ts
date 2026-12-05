@@ -9,6 +9,13 @@ import { z } from 'zod';
 import { ERP_ENDPOINTS_CONFIG } from './config/erp-endpoints.ts';
 import { env } from './config/env.ts';
 import { defaultErpClient } from './integrations/erp/erp-client.ts';
+import {
+  defaultInovarFiscalHttpClient,
+  emitErpCallbackEvent,
+  erpCallbackBus,
+  extractOrdersFromJobResult,
+  type InovarFiscalCallbackPayload,
+} from './integrations/erp/inovar-fiscal-http-client.ts';
 import { defaultInovarFiscalMcpClient } from './integrations/erp/inovar-fiscal-mcp-client.ts';
 import { inovarFiscalSyncService } from './services/inovar-fiscal-sync.ts';
 import { logger } from './utils/logger.ts';
@@ -45,8 +52,10 @@ export function createApiServer(): Express {
         mode: env.ERP_MODE,
         baseUrl: env.INOVAR_FISCAL_API_URL || env.ERP_API_BASE_URL,
         mcpUrl: defaultInovarFiscalMcpClient.url,
+        callbackUrl: defaultInovarFiscalHttpClient.getCallbackUrl() ?? null,
         productionReady:
-          env.ERP_MODE === 'live' && defaultInovarFiscalMcpClient.isConfigured(),
+          env.ERP_MODE === 'live' &&
+          (defaultInovarFiscalHttpClient.isConfigured() || defaultInovarFiscalMcpClient.isConfigured()),
         sync: inovarFiscalSyncService.getStatus(),
       },
       aiProviders: {
@@ -189,6 +198,61 @@ export function createApiServer(): Express {
         error: err instanceof Error ? err.message : 'Erro ao sincronizar com o InovarFiscal ERP.',
       });
     }
+  });
+
+  // 4.2. Webhook de Callback assíncrono chamado pelo InovarFiscal ao concluir/falhar um Job
+  app.post('/api/erp/callback', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const jobId = String(body.jobId ?? body.id ?? '').trim();
+    const status = String(body.status ?? '').trim().toUpperCase();
+
+    if (!jobId || !status) {
+      res.status(400).json({ error: 'Payload de callback inválido: jobId/id e status são obrigatórios.' });
+      return;
+    }
+
+    const payload: InovarFiscalCallbackPayload = {
+      jobId,
+      status,
+      result: body.result,
+      error: typeof body.error === 'string' ? body.error : undefined,
+    };
+
+    if (status === 'COMPLETED') {
+      const orders = extractOrdersFromJobResult(payload.result);
+      if (orders.length > 0) {
+        defaultErpClient.mockStore.ingestRawOrders(orders);
+      }
+    }
+
+    inovarFiscalSyncService.handleCallback(payload);
+    emitErpCallbackEvent(payload);
+
+    logger.info({ jobId, status }, '[WebhookCallback] Callback recebido do InovarFiscal');
+    res.json({ ok: true, jobId, status });
+  });
+
+  // 4.3. Stream SSE local para os workers LiveKit (processos filhos) receberem callbacks instantaneamente
+  app.get('/api/erp/events', (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const onJob = (payload: InovarFiscalCallbackPayload) => {
+      res.write(`event: job\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    erpCallbackBus.on('job', onJob);
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 25000);
+    keepAlive.unref();
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      erpCallbackBus.off('job', onJob);
+    });
   });
 
   // 5. Healthcheck simples para proxies e monitoramento de deploy (Render, AWS, GCP)
