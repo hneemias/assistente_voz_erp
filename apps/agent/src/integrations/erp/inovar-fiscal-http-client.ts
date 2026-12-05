@@ -703,25 +703,30 @@ export class InovarFiscalHttpClient {
   }
 }
 
+function isFullRawServiceOrder(obj: unknown): obj is RawErpServiceOrder {
+  if (!obj || typeof obj !== 'object' || !('numero' in obj)) return false;
+  const rec = obj as Record<string, unknown>;
+  // Um payload completo de OS sempre traz cliente, itens ou data; retornos parciais de PATCH /status só trazem numero/statusId.
+  return Boolean(rec.cliente || Array.isArray(rec.itens) || rec.data);
+}
+
 export function extractOrdersFromJobResult(result: unknown): RawErpServiceOrder[] {
   if (!result) return [];
   if (Array.isArray(result)) {
-    return result.filter((o): o is RawErpServiceOrder => Boolean(o && typeof o === 'object' && 'numero' in o));
+    return result.filter(isFullRawServiceOrder);
   }
   if (typeof result === 'object') {
     const obj = result as Record<string, unknown>;
     for (const key of ['result', 'orders', 'data', 'serviceOrders', 'items']) {
       if (Array.isArray(obj[key])) {
-        return (obj[key] as unknown[]).filter(
-          (o): o is RawErpServiceOrder => Boolean(o && typeof o === 'object' && 'numero' in o),
-        );
+        return (obj[key] as unknown[]).filter(isFullRawServiceOrder);
       }
     }
-    if ('order' in obj && obj.order && typeof obj.order === 'object' && 'numero' in (obj.order as object)) {
-      return [obj.order as RawErpServiceOrder];
+    if ('order' in obj && isFullRawServiceOrder(obj.order)) {
+      return [obj.order];
     }
-    if ('numero' in obj) {
-      return [obj as unknown as RawErpServiceOrder];
+    if (isFullRawServiceOrder(obj)) {
+      return [obj];
     }
   }
   return [];

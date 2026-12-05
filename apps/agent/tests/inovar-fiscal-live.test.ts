@@ -285,4 +285,67 @@ describe('Integração Live InovarFiscal via MCP', () => {
     expect(store.consultarOS('9985').status).toBe('em_processo');
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('preserva cliente, equipamento, itens e valor_total quando callback de status retorna apenas { numero, statusId }', async () => {
+    const store = new ErpSqliteStore(':memory:');
+    store.reset();
+    store.ingestRawOrders([
+      {
+        numero: '4420',
+        data: '04/12/2026',
+        cliente: 'Rogério Carlos dos Santos',
+        totalOS: 120,
+        situacao: 'Em aberto',
+        equipamento: 'Notebook Lenovo',
+        itens: [
+          {
+            seq: '1',
+            codigo: '1091',
+            produtoServico: 'FORMATACAO DESKTOP',
+            unidade: 'UN',
+            valorUnitario: 120,
+            quantidade: 1,
+            valorTotal: 120,
+          },
+        ],
+        cobrancas: [],
+      },
+    ]);
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ jobId: 'job-cb-4420', status: 'PENDING' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    const httpClient = new InovarFiscalHttpClient({
+      baseUrl: 'https://inovarfiscal.hneemias.cloud',
+      apiKey: 'test-key',
+      callbackUrl: 'https://voice.hneemias.cloud/api/erp/callback',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const client = new ErpClient({
+      mode: 'live',
+      mockStore: store,
+      httpClient,
+    });
+
+    await client.alterarStatusOS('4420', 'em_processo');
+
+    // Simula callback parcial apenas com numero e statusId (sem cliente, equipamento ou itens)
+    emitErpCallbackEvent({
+      jobId: 'job-cb-4420',
+      status: 'COMPLETED',
+      result: { numero: '4420', statusId: 'em_processo', message: 'Status atualizado' },
+    });
+
+    const osAtualizada = store.consultarDetalhesOS('4420');
+    expect(osAtualizada.status).toBe('em_processo');
+    expect(osAtualizada.cliente_nome).toBe('Rogério Carlos dos Santos');
+    expect(osAtualizada.veiculo_equipamento).toBe('Notebook Lenovo');
+    expect(osAtualizada.valor_total).toBe(120);
+    expect(osAtualizada.servicos).toHaveLength(1);
+  });
 });

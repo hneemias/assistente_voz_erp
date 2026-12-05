@@ -222,6 +222,13 @@ export function createApiServer(): Express {
       const orders = extractOrdersFromJobResult(payload.result);
       if (orders.length > 0) {
         defaultErpClient.mockStore.ingestRawOrders(orders);
+      } else if (payload.result && typeof payload.result === 'object') {
+        const resObj = payload.result as Record<string, unknown>;
+        const num = resObj.numero ? String(resObj.numero) : '';
+        const st = resObj.situacao || resObj.statusId || resObj.status;
+        if (num && st) {
+          defaultErpClient.mockStore.ingestRawOrders([{ numero: num, situacao: String(st) }]);
+        }
       }
     }
 

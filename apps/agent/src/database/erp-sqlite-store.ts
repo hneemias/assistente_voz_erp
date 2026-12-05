@@ -102,7 +102,7 @@ function mapSituationToStatus(situacao: string): StatusOS {
   if (norm.includes('finaliz')) return 'finalizado';
   if (norm.includes('concluid')) return 'concluido';
   if (norm.includes('cancel')) return 'cancelada';
-  if (norm.includes('nao aprovad') || norm.includes('reprovad')) return 'nao_aprovado';
+  if (norm.includes('nao aprovad') || norm.includes('nao_aprovad') || norm.includes('reprovad')) return 'nao_aprovado';
   if (norm.includes('terceiro')) return 'em_processo_terceiros';
   if (norm.includes('autoriz') || norm.includes('aprovacao')) return 'aguardando_autorizacao';
   if (norm.includes('peca')) return 'aguardando_peca';
@@ -431,6 +431,23 @@ export class ErpSqliteStore {
 
     for (const raw of rawOrders || []) {
       if (!raw || !raw.numero) continue;
+
+      // Proteção contra payloads parciais (ex: retorno de PATCH /status contendo apenas { numero, statusId }):
+      // nunca sobrescreve cliente, equipamento, itens e totais existentes com valores default.
+      const hasFullOrderFields = Boolean(raw.cliente || Array.isArray(raw.itens) || raw.data);
+      if (!hasFullOrderFields) {
+        const rawStatus = raw.situacao || raw.statusId || raw.status;
+        if (rawStatus) {
+          const mappedStatus = mapSituationToStatus(String(rawStatus));
+          try {
+            this.alterarStatusOS(String(raw.numero), mappedStatus);
+          } catch {
+            // OS ainda não está no cache local; não cria registro vazio
+          }
+        }
+        continue;
+      }
+
       count++;
       const osServicos: ItemServicoOS[] = [];
       const osProdutos: ItemProdutoOS[] = [];

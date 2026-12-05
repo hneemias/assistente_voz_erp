@@ -1318,24 +1318,27 @@ var InovarFiscalHttpClient = class {
     this.activeTrackers.add(timer);
   }
 };
+function isFullRawServiceOrder(obj) {
+  if (!obj || typeof obj !== "object" || !("numero" in obj)) return false;
+  const rec = obj;
+  return Boolean(rec.cliente || Array.isArray(rec.itens) || rec.data);
+}
 function extractOrdersFromJobResult(result) {
   if (!result) return [];
   if (Array.isArray(result)) {
-    return result.filter((o) => Boolean(o && typeof o === "object" && "numero" in o));
+    return result.filter(isFullRawServiceOrder);
   }
   if (typeof result === "object") {
     const obj = result;
     for (const key of ["result", "orders", "data", "serviceOrders", "items"]) {
       if (Array.isArray(obj[key])) {
-        return obj[key].filter(
-          (o) => Boolean(o && typeof o === "object" && "numero" in o)
-        );
+        return obj[key].filter(isFullRawServiceOrder);
       }
     }
-    if ("order" in obj && obj.order && typeof obj.order === "object" && "numero" in obj.order) {
+    if ("order" in obj && isFullRawServiceOrder(obj.order)) {
       return [obj.order];
     }
-    if ("numero" in obj) {
+    if (isFullRawServiceOrder(obj)) {
       return [obj];
     }
   }
@@ -3222,7 +3225,7 @@ function mapSituationToStatus(situacao) {
   if (norm.includes("finaliz")) return "finalizado";
   if (norm.includes("concluid")) return "concluido";
   if (norm.includes("cancel")) return "cancelada";
-  if (norm.includes("nao aprovad") || norm.includes("reprovad")) return "nao_aprovado";
+  if (norm.includes("nao aprovad") || norm.includes("nao_aprovad") || norm.includes("reprovad")) return "nao_aprovado";
   if (norm.includes("terceiro")) return "em_processo_terceiros";
   if (norm.includes("autoriz") || norm.includes("aprovacao")) return "aguardando_autorizacao";
   if (norm.includes("peca")) return "aguardando_peca";
@@ -3537,6 +3540,18 @@ var ErpSqliteStore = class {
     `);
     for (const raw of rawOrders || []) {
       if (!raw || !raw.numero) continue;
+      const hasFullOrderFields = Boolean(raw.cliente || Array.isArray(raw.itens) || raw.data);
+      if (!hasFullOrderFields) {
+        const rawStatus = raw.situacao || raw.statusId || raw.status;
+        if (rawStatus) {
+          const mappedStatus = mapSituationToStatus(String(rawStatus));
+          try {
+            this.alterarStatusOS(String(raw.numero), mappedStatus);
+          } catch {
+          }
+        }
+        continue;
+      }
       count++;
       const osServicos = [];
       const osProdutos = [];
@@ -5780,6 +5795,13 @@ function createApiServer() {
       const orders = extractOrdersFromJobResult(payload.result);
       if (orders.length > 0) {
         defaultErpClient.mockStore.ingestRawOrders(orders);
+      } else if (payload.result && typeof payload.result === "object") {
+        const resObj = payload.result;
+        const num = resObj.numero ? String(resObj.numero) : "";
+        const st = resObj.situacao || resObj.statusId || resObj.status;
+        if (num && st) {
+          defaultErpClient.mockStore.ingestRawOrders([{ numero: num, situacao: String(st) }]);
+        }
       }
     }
     inovarFiscalSyncService.handleCallback(payload);
