@@ -944,9 +944,12 @@ var InovarFiscalHttpClient = class {
         { jobId: payload.jobId, label: entry.label, error: payload.error },
         "[InovarFiscalHTTP] Callback recebido: job falhou"
       );
-      queueIdleAnnouncement(
-        entry.onFailedMessage || `Houve uma falha ao processar ${entry.label} no Inovar Fiscal: ${payload.error || "erro desconhecido"}.`
-      );
+      entry.onFailed?.(payload.error);
+      if (!entry.onFailed || entry.onFailedMessage) {
+        queueIdleAnnouncement(
+          entry.onFailedMessage || `Houve uma falha ao processar ${entry.label} no Inovar Fiscal: ${payload.error || "erro desconhecido"}.`
+        );
+      }
     }
   }
   ensureLocalSseBridge() {
@@ -1253,12 +1256,14 @@ var InovarFiscalHttpClient = class {
       this.ensureLocalSseBridge();
       const timeoutTimer = setTimeout(() => {
         this.pendingCallbacks.delete(params.jobId);
+        params.onFailed?.("Timeout aguardando callback");
         logger.warn({ jobId: params.jobId, label: params.label }, "[InovarFiscalHTTP] Timeout aguardando callback");
       }, maxWaitMs);
       timeoutTimer.unref();
       this.pendingCallbacks.set(params.jobId, {
         label: params.label,
         onCompleted: params.onCompleted,
+        onFailed: params.onFailed,
         onFailedMessage: params.onFailedMessage,
         timeoutTimer,
         startTime
@@ -5678,7 +5683,18 @@ var InovarFiscalSyncService = class {
         startTime: Date.now()
       };
       logger.info({ jobId: data.jobId, numeroOs: cleanNumero, mode: callbackUrl ? "callback" : "polling" }, "[InovarFiscalSync] Job enfileirado com sucesso.");
-      if (!callbackUrl) {
+      if (callbackUrl) {
+        defaultInovarFiscalHttpClient.trackJobInBackground({
+          jobId: data.jobId,
+          label: cleanNumero ? `busca da OS ${cleanNumero}` : "sincroniza\xE7\xE3o com o ERP",
+          onCompleted: (result) => {
+            this.handleCallback({ jobId: data.jobId, status: "COMPLETED", result });
+          },
+          onFailed: (error) => {
+            this.handleCallback({ jobId: data.jobId, status: "FAILED", error });
+          }
+        });
+      } else {
         this.startPolling(data.jobId, cleanNumero, Boolean(options?.silent));
       }
       return {

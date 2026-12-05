@@ -195,6 +195,7 @@ export class InovarFiscalHttpClient {
     {
       label: string;
       onCompleted?: (result: unknown) => string | void;
+      onFailed?: (error?: string) => void;
       onFailedMessage?: string;
       timeoutTimer: NodeJS.Timeout;
       startTime: number;
@@ -239,10 +240,13 @@ export class InovarFiscalHttpClient {
         { jobId: payload.jobId, label: entry.label, error: payload.error },
         '[InovarFiscalHTTP] Callback recebido: job falhou',
       );
-      queueIdleAnnouncement(
-        entry.onFailedMessage ||
-          `Houve uma falha ao processar ${entry.label} no Inovar Fiscal: ${payload.error || 'erro desconhecido'}.`,
-      );
+      entry.onFailed?.(payload.error);
+      if (!entry.onFailed || entry.onFailedMessage) {
+        queueIdleAnnouncement(
+          entry.onFailedMessage ||
+            `Houve uma falha ao processar ${entry.label} no Inovar Fiscal: ${payload.error || 'erro desconhecido'}.`,
+        );
+      }
     }
   }
 
@@ -635,6 +639,7 @@ export class InovarFiscalHttpClient {
     jobId: string;
     label: string;
     onCompleted?: (result: unknown) => string | void;
+    onFailed?: (error?: string) => void;
     onFailedMessage?: string;
     pollIntervalMs?: number;
     maxWaitMs?: number;
@@ -647,6 +652,7 @@ export class InovarFiscalHttpClient {
       this.ensureLocalSseBridge();
       const timeoutTimer = setTimeout(() => {
         this.pendingCallbacks.delete(params.jobId);
+        params.onFailed?.('Timeout aguardando callback');
         logger.warn({ jobId: params.jobId, label: params.label }, '[InovarFiscalHTTP] Timeout aguardando callback');
       }, maxWaitMs);
       timeoutTimer.unref();
@@ -654,6 +660,7 @@ export class InovarFiscalHttpClient {
       this.pendingCallbacks.set(params.jobId, {
         label: params.label,
         onCompleted: params.onCompleted,
+        onFailed: params.onFailed,
         onFailedMessage: params.onFailedMessage,
         timeoutTimer,
         startTime,

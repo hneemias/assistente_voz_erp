@@ -1,6 +1,7 @@
 import { env } from '../config/env.ts';
 import { defaultMockStore } from '../integrations/erp/erp-mock-adapter.ts';
 import {
+  defaultInovarFiscalHttpClient,
   resolvePublicCallbackUrl,
   type InovarFiscalCallbackPayload,
 } from '../integrations/erp/inovar-fiscal-http-client.ts';
@@ -180,7 +181,18 @@ export class InovarFiscalSyncService {
 
       logger.info({ jobId: data.jobId, numeroOs: cleanNumero, mode: callbackUrl ? 'callback' : 'polling' }, '[InovarFiscalSync] Job enfileirado com sucesso.');
 
-      if (!callbackUrl) {
+      if (callbackUrl) {
+        defaultInovarFiscalHttpClient.trackJobInBackground({
+          jobId: data.jobId,
+          label: cleanNumero ? `busca da OS ${cleanNumero}` : 'sincronização com o ERP',
+          onCompleted: (result) => {
+            this.handleCallback({ jobId: data.jobId, status: 'COMPLETED', result });
+          },
+          onFailed: (error) => {
+            this.handleCallback({ jobId: data.jobId, status: 'FAILED', error });
+          },
+        });
+      } else {
         this.startPolling(data.jobId, cleanNumero, Boolean(options?.silent));
       }
 
