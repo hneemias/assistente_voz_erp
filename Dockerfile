@@ -2,11 +2,8 @@ FROM node:22-bookworm-slim
 
 WORKDIR /app
 
-# Instala ferramentas essenciais do sistema e fuso horário de Brasília
+# Instala curl, certificados e fuso horário de Brasília (sem compiladores pesados)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 \
-    make \
-    g++ \
     curl \
     ca-certificates \
     tzdata \
@@ -15,27 +12,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV TZ=America/Sao_Paulo
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 
-# Garante que durante o build o npm instale todos os devDependencies para compilação
-ENV NODE_ENV=development
+# Ambiente de produção: instala apenas dependências de runtime e usa dist/ pré-compilado localmente
+ENV NODE_ENV=production
+ENV PORT=3001
 
 # Copia manifests para aproveitar cache das camadas
 COPY package.json package-lock.json ./
 COPY apps/agent/package.json ./apps/agent/
 COPY apps/web/package.json ./apps/web/
 
-# Instala dependências completas do monorepo
-RUN npm ci --include=dev
+# Instala apenas dependências de produção
+RUN npm ci --omit=dev
 
-# Copia o código-fonte
+# Copia os artefatos pré-compilados (apps/agent/dist e apps/web/dist) e arquivos necessários
 COPY apps ./apps
 COPY scripts ./scripts
-
-# Compila o frontend React (apps/web/dist) e o backend/agente (apps/agent/dist)
-RUN npm run build
-
-# Altera para ambiente de produção para execução
-ENV NODE_ENV=production
-ENV PORT=3001
 
 # Expõe a porta HTTP configurada
 EXPOSE 3001
